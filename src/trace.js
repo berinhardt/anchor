@@ -11,7 +11,7 @@ import { performance } from 'node:perf_hooks';
 export const TRACE_FILTER =
   '%file,%desc,%process,io_uring_setup,io_uring_enter,io_uring_register,getcwd';
 
-const STRACE_COMMON_ARGS = ['-f', '-qq', '-s', '8192'];
+const STRACE_COMMON_ARGS = ['-f', '-qq', '-s', '8192', '-y'];
 
 const MODELED_SYSCALLS = new Set([
   'open',
@@ -345,6 +345,7 @@ function splitTopLevelArgs(argsText) {
   const args = [];
   let current = '';
   let depth = 0;
+  let angleDepth = 0;
   let inString = false;
   for (let index = 0; index < argsText.length; index += 1) {
     const character = argsText[index];
@@ -356,6 +357,16 @@ function splitTopLevelArgs(argsText) {
       } else if (character === '"') {
         inString = false;
       }
+      continue;
+    }
+    if (angleDepth > 0) {
+      current += character;
+      if (character === '>') angleDepth -= 1;
+      continue;
+    }
+    if (character === '<') {
+      angleDepth += 1;
+      current += character;
       continue;
     }
     if (character === '"') {
@@ -392,6 +403,7 @@ function parseCompletedRecord(text) {
     throw new TraceParseError(`invalid syscall name in line: ${text}`);
   }
   let depth = 0;
+  let angleDepth = 0;
   let inString = false;
   let closeIndex = -1;
   for (let index = openIndex; index < text.length; index += 1) {
@@ -402,6 +414,14 @@ function parseCompletedRecord(text) {
       } else if (character === '"') {
         inString = false;
       }
+      continue;
+    }
+    if (angleDepth > 0) {
+      if (character === '>') angleDepth -= 1;
+      continue;
+    }
+    if (character === '<') {
+      angleDepth += 1;
       continue;
     }
     if (character === '"') {
@@ -430,7 +450,7 @@ function parseCompletedRecord(text) {
 function parseResult(resultText) {
   const trimmed = resultText.trim();
   if (trimmed === '?' || trimmed.startsWith('?')) {
-    return { success: false, unknown: true, value: null, error: null };
+    return { success: false, unknown: true, value: null, error: null, fdPath: null };
   }
   if (trimmed.startsWith('-')) {
     const match = /^-1\s+(E[A-Z0-9]+)/.exec(trimmed);
@@ -439,22 +459,103 @@ function parseResult(resultText) {
       unknown: false,
       value: null,
       error: match ? match[1] : 'ERROR',
+      fdPath: null,
+    };
+  }
+  const fdMatch = /^(\d+)(?:<([\s\S]*)>)?$/.exec(trimmed);
+  if (fdMatch) {
+    const fdPath =
+      fdMatch[2] === undefined
+        ? null
+        : unescapeFdAnnotation(fdMatch[2]).replace(/ \(deleted\)$/, '');
+    return {
+      success: true,
+      unknown: false,
+      value: Number(fdMatch[1]),
+      error: null,
+      fdPath,
     };
   }
   const token = trimmed.split(/[\s,]/)[0];
-  if (/^\d+$/.test(token)) {
-    return { success: true, unknown: false, value: Number(token), error: null };
-  }
   if (/^0x[0-9a-fA-F]+$/.test(token)) {
-    return { success: true, unknown: false, value: null, error: null };
+    return { success: true, unknown: false, value: null, error: null, fdPath: null };
   }
   // Results such as `read(...) = 0` or `open(...) = 3` are numeric; pointers
   // and other non-error values are success.
-  return { success: !trimmed.startsWith('-'), unknown: false, value: null, error: null };
+  return {
+    success: !trimmed.startsWith('-'),
+    unknown: false,
+    value: null,
+    error: null,
+    fdPath: null,
+  };
+}
+
+function unescapeFdAnnotation(value) {
+  let result = '';
+  for (let index = 0; index < value.length; index += 1) {
+    const character = value[index];
+    if (character !== '\\') {
+      result += character;
+      continue;
+    }
+    index += 1;
+    if (index >= value.length) throw new TraceParseError('truncated escape in fd annotation');
+    const escaped = value[index];
+    const simple = {
+      n: '\n',
+      r: '\r',
+      t: '\t',
+      v: '\v',
+      f: '\f',
+      a: '\x07',
+      b: '\b',
+      e: '\x1b',
+      '\\': '\\',
+      '"': '"',
+      "'": "'",
+      '?': '?',
+    };
+    if (Object.hasOwn(simple, escaped)) {
+      result += simple[escaped];
+      continue;
+    }
+    if (escaped === 'x' || escaped === 'X') {
+      let hex = '';
+      index += 1;
+      while (hex.length < 2 && index < value.length && /[0-9a-fA-F]/.test(value[index])) {
+        hex += value[index];
+        index += 1;
+      }
+      if (hex.length === 0) throw new TraceParseError('bad hex escape in fd annotation');
+      result += String.fromCharCode(Number.parseInt(hex, 16));
+      index -= 1;
+      continue;
+    }
+    if (/[0-7]/.test(escaped)) {
+      let octal = escaped;
+      while (octal.length < 3 && index + 1 < value.length && /[0-7]/.test(value[index + 1])) {
+        index += 1;
+        octal += value[index];
+      }
+      result += String.fromCharCode(Number.parseInt(octal, 8));
+      continue;
+    }
+    result += escaped;
+  }
+  return result;
+}
+
+function stripFdAnnotation(token) {
+  const value = token.trim();
+  const annotationIndex = value.indexOf('<');
+  if (annotationIndex === -1) return value;
+  if (!value.endsWith('>')) throw new TraceParseError(`malformed fd annotation: ${token}`);
+  return value.slice(0, annotationIndex);
 }
 
 function parseFd(token) {
-  const value = token.trim();
+  const value = stripFdAnnotation(token);
   if (value === 'AT_FDCWD' || value === '-100') return -100;
   if (/^-?\d+$/.test(value)) return Number(value);
   if (/^0x[0-9a-fA-F]+$/.test(value)) return Number.parseInt(value, 16);
@@ -596,12 +697,16 @@ function createRootProc(initialCwd) {
 
 function addObservation(state, rawPath, kind, options = {}) {
   if (!rawPath || isExcludedPath(rawPath, state.excludedRoots)) return;
-  state.observationEvents.push({
+  const event = {
     path: rawPath,
     kind,
     follow: kind === 'metadata' ? options.follow !== false : false,
     seq: state.seq,
-  });
+  };
+  if (typeof options.knownFollowPath === 'string') {
+    event.knownFollowPath = options.knownFollowPath;
+  }
+  state.observationEvents.push(event);
 }
 
 function addPathChange(state, targetPath, change) {
@@ -616,11 +721,15 @@ function addPathChange(state, targetPath, change) {
 
 function recordOutputEvent(state, rawPath, options) {
   if (!rawPath || isExcludedPath(rawPath, state.excludedRoots)) return;
-  state.outputEvents.push({
+  const event = {
     path: rawPath,
     follow: Boolean(options.follow),
     seq: state.seq,
-  });
+  };
+  if (typeof options.knownFollowPath === 'string') {
+    event.knownFollowPath = options.knownFollowPath;
+  }
+  state.outputEvents.push(event);
 }
 
 function addOutput(state, rawPath, options = {}) {
@@ -642,7 +751,10 @@ function addOutput(state, rawPath, options = {}) {
       } else {
         state.outputs.set(parent, { follow: Boolean(options.follow) });
       }
-      recordOutputEvent(state, parent, options);
+      recordOutputEvent(state, parent, {
+        follow: Boolean(options.follow),
+        knownFollowPath: undefined,
+      });
     }
   }
 }
@@ -683,20 +795,20 @@ function resolvePath(proc, state, dirfdToken, pathToken, flagsToken, options = {
   }
   if (path.isAbsolute(rawString)) return path.resolve(rawString);
   let base;
-  if (
-    dirfdToken === undefined ||
-    dirfdToken === null ||
-    dirfdToken === 'AT_FDCWD' ||
-    dirfdToken === '-100'
-  ) {
+  if (dirfdToken === undefined || dirfdToken === null) {
     base = proc.fs.cwd;
   } else {
-    const { entry } = lookupFdEntry(proc, dirfdToken);
-    if (!entry) throw new TraceParseError(`unresolved dirfd ${dirfdToken}`);
-    if (entry.kind !== 'file') {
-      throw new TraceParseError(`unresolved ${entry.kind} dirfd ${dirfdToken}`);
+    const dirfd = parseFd(dirfdToken);
+    if (dirfd === -100) {
+      base = proc.fs.cwd;
+    } else {
+      const { entry } = lookupFdEntry(proc, dirfdToken);
+      if (!entry) throw new TraceParseError(`unresolved dirfd ${dirfdToken}`);
+      if (entry.kind !== 'file') {
+        throw new TraceParseError(`unresolved ${entry.kind} dirfd ${dirfdToken}`);
+      }
+      base = entry.path;
     }
-    base = entry.path;
   }
   return path.resolve(base, rawString);
 }
@@ -743,6 +855,7 @@ function handleOpen(record, parsed, proc, state, dirfdArg, pathArg, flagsArg) {
   proc.files.fds.set(result.value, {
     kind: 'file',
     path: rawPath,
+    resolvedPath: result.fdPath ?? null,
     cloexec: flags.cloexec,
   });
   if (flags.create && flags.exclude) {
@@ -750,13 +863,16 @@ function handleOpen(record, parsed, proc, state, dirfdArg, pathArg, flagsArg) {
   }
   if (isExcludedPath(rawPath, state.excludedRoots)) return;
   if (!flags.directory && !flags.pathOnly && (flags.accessMode === 0 || flags.accessMode === 2)) {
-    addObservation(state, rawPath, 'content');
+    addObservation(state, rawPath, 'content', {
+      knownFollowPath: result.fdPath ?? undefined,
+    });
   }
   const createsOrTruncates = flags.trunc || flags.tmpfile || flags.create;
   if (createsOrTruncates) {
     addOutput(state, rawPath, {
       parent: flags.create || flags.tmpfile,
       follow: !flags.nofollow,
+      knownFollowPath: !flags.nofollow ? result.fdPath ?? undefined : undefined,
     });
   }
 }
@@ -786,7 +902,11 @@ function handleRead(record, args, proc, state) {
     return;
   }
   if (entry.kind !== 'file') return;
-  if (result.success) addObservation(state, entry.path, 'content');
+  if (result.success) {
+    addObservation(state, entry.path, 'content', {
+      knownFollowPath: entry.resolvedPath ?? undefined,
+    });
+  }
   void fd;
 }
 
@@ -798,7 +918,12 @@ function handleWrite(record, args, proc, state) {
     return;
   }
   if (entry.kind !== 'file') return;
-  if (result.success) addOutput(state, entry.path, { follow: true });
+  if (result.success) {
+    addOutput(state, entry.path, {
+      follow: true,
+      knownFollowPath: entry.resolvedPath ?? undefined,
+    });
+  }
 }
 
 function handleFdMutation(record, args, proc, state) {
@@ -809,7 +934,12 @@ function handleFdMutation(record, args, proc, state) {
     return;
   }
   if (entry.kind !== 'file') return;
-  if (result.success) addOutput(state, entry.path, { follow: true });
+  if (result.success) {
+    addOutput(state, entry.path, {
+      follow: true,
+      knownFollowPath: entry.resolvedPath ?? undefined,
+    });
+  }
 }
 
 function handlePathMutation(record, rawPath, state, options = {}) {
@@ -1065,9 +1195,14 @@ function processRecord(rawRecord, state) {
       proc.files.fds.set(result.value, {
         kind: 'file',
         path: rawPath,
+        resolvedPath: result.fdPath ?? null,
         cloexec: flags.cloexec,
       });
-      addOutput(state, rawPath, { parent: true, follow: true });
+      addOutput(state, rawPath, {
+        parent: true,
+        follow: true,
+        knownFollowPath: result.fdPath ?? undefined,
+      });
       return;
     }
     case 'close': {
@@ -1171,7 +1306,10 @@ function processRecord(rawRecord, state) {
       if (!entry) throw new TraceParseError(`mmap of unknown fd ${fdToken}`);
       if (entry.kind !== 'file') return;
       if (prot.includes('PROT_WRITE') && mapFlags.includes('MAP_SHARED')) {
-        addOutput(state, entry.path, { follow: true });
+        addOutput(state, entry.path, {
+          follow: true,
+          knownFollowPath: entry.resolvedPath ?? undefined,
+        });
       }
       return;
     }
@@ -1204,7 +1342,10 @@ function processRecord(rawRecord, state) {
       }
       if (entry.kind !== 'file') return;
       if (result.success) {
-        addObservation(state, entry.path, 'metadata', { follow: true });
+        addObservation(state, entry.path, 'metadata', {
+          follow: true,
+          knownFollowPath: entry.resolvedPath ?? undefined,
+        });
       }
       return;
     }
@@ -1266,7 +1407,9 @@ function processRecord(rawRecord, state) {
       if (!entry) throw new TraceParseError(`getdents on unknown fd ${args[0]}`);
       if (entry.kind !== 'file') return;
       if (result.success) {
-        addObservation(state, entry.path, 'directory');
+        addObservation(state, entry.path, 'directory', {
+          knownFollowPath: entry.resolvedPath ?? undefined,
+        });
       }
       return;
     }
@@ -1408,8 +1551,17 @@ function processRecord(rawRecord, state) {
       if (!inEntry) throw new TraceParseError(`copy_file_range unknown fd ${args[0]}`);
       if (!outEntry) throw new TraceParseError(`copy_file_range unknown fd ${args[2]}`);
       if (result.value !== null && result.value > 0) {
-        if (inEntry.kind === 'file') addObservation(state, inEntry.path, 'content');
-        if (outEntry.kind === 'file') addOutput(state, outEntry.path, { follow: true });
+        if (inEntry.kind === 'file') {
+          addObservation(state, inEntry.path, 'content', {
+            knownFollowPath: inEntry.resolvedPath ?? undefined,
+          });
+        }
+        if (outEntry.kind === 'file') {
+          addOutput(state, outEntry.path, {
+            follow: true,
+            knownFollowPath: outEntry.resolvedPath ?? undefined,
+          });
+        }
       }
       return;
     }
@@ -1420,8 +1572,17 @@ function processRecord(rawRecord, state) {
       if (!outEntry) throw new TraceParseError(`sendfile unknown fd ${args[0]}`);
       if (!inEntry) throw new TraceParseError(`sendfile unknown fd ${args[1]}`);
       if (result.value !== null && result.value > 0) {
-        if (inEntry.kind === 'file') addObservation(state, inEntry.path, 'content');
-        if (outEntry.kind === 'file') addOutput(state, outEntry.path, { follow: true });
+        if (inEntry.kind === 'file') {
+          addObservation(state, inEntry.path, 'content', {
+            knownFollowPath: inEntry.resolvedPath ?? undefined,
+          });
+        }
+        if (outEntry.kind === 'file') {
+          addOutput(state, outEntry.path, {
+            follow: true,
+            knownFollowPath: outEntry.resolvedPath ?? undefined,
+          });
+        }
       }
       return;
     }
@@ -1432,8 +1593,17 @@ function processRecord(rawRecord, state) {
       if (!inEntry) throw new TraceParseError(`splice unknown fd ${args[0]}`);
       if (!outEntry) throw new TraceParseError(`splice unknown fd ${args[2]}`);
       if (result.value !== null && result.value > 0) {
-        if (inEntry.kind === 'file') addObservation(state, inEntry.path, 'content');
-        if (outEntry.kind === 'file') addOutput(state, outEntry.path, { follow: true });
+        if (inEntry.kind === 'file') {
+          addObservation(state, inEntry.path, 'content', {
+            knownFollowPath: inEntry.resolvedPath ?? undefined,
+          });
+        }
+        if (outEntry.kind === 'file') {
+          addOutput(state, outEntry.path, {
+            follow: true,
+            knownFollowPath: outEntry.resolvedPath ?? undefined,
+          });
+        }
       }
       return;
     }
@@ -1480,7 +1650,9 @@ function processRecord(rawRecord, state) {
     case 'pipe':
     case 'pipe2': {
       if (!result.success) return;
-      const match = /\[(\d+)\s*,\s*(\d+)\]/.exec(args[0] ?? '');
+      const match = /\[(\d+)(?:<[\s\S]*?>)?\s*,\s*(\d+)(?:<[\s\S]*?>)?\]/.exec(
+        args[0] ?? '',
+      );
       if (!match) throw new TraceParseError('cannot parse pipe fd pair');
       const cloexec = name === 'pipe2' && hasFlagToken(args[1] ?? '', 'O_CLOEXEC', 0o2000000);
       proc.files.fds.set(Number(match[1]), { kind: 'anonymous', cloexec });
@@ -1495,7 +1667,9 @@ function processRecord(rawRecord, state) {
     }
     case 'socketpair': {
       if (!result.success) return;
-      const match = /\[(\d+)\s*,\s*(\d+)\]/.exec(args[3] ?? args[2] ?? '');
+      const match = /\[(\d+)(?:<[\s\S]*?>)?\s*,\s*(\d+)(?:<[\s\S]*?>)?\]/.exec(
+        args[3] ?? args[2] ?? '',
+      );
       if (!match) throw new TraceParseError('cannot parse socketpair fd pair');
       proc.files.fds.set(Number(match[1]), { kind: 'anonymous', cloexec: false });
       proc.files.fds.set(Number(match[2]), { kind: 'anonymous', cloexec: false });
@@ -1686,6 +1860,54 @@ function resolveAbsoluteWithHistory(rawPath, state, seq, options = {}) {
   return { resolved: current };
 }
 
+function canonicalizeChangeTarget(rawPath, state, seq) {
+  const resolved = resolveAbsoluteWithHistory(rawPath, state, seq, {
+    followFinal: false,
+  });
+  if (resolved.unresolved) {
+    throw new TraceParseError(
+      `cannot resolve path change for ${rawPath}: ${resolved.unresolved}`,
+    );
+  }
+  return resolved.resolved;
+}
+
+function canonicalizePathChanges(state) {
+  const rawEntries = [];
+  let order = 0;
+  for (const [rawPath, changes] of state.pathChanges) {
+    for (const change of changes) {
+      const canonicalTarget = canonicalizeChangeTarget(rawPath, state, change.seq);
+      let canonicalFrom = null;
+      if (typeof change.from === 'string') {
+        canonicalFrom = canonicalizeChangeTarget(change.from, state, change.seq);
+      }
+      rawEntries.push({
+        key: canonicalTarget,
+        change: {
+          ...change,
+          ...(canonicalFrom === null ? {} : { from: canonicalFrom }),
+        },
+        order: order++,
+      });
+    }
+  }
+  rawEntries.sort((left, right) => {
+    if (left.change.seq !== right.change.seq) return left.change.seq - right.change.seq;
+    return left.order - right.order;
+  });
+  const canonical = new Map();
+  for (const { key, change } of rawEntries) {
+    let changes = canonical.get(key);
+    if (!changes) {
+      changes = [];
+      canonical.set(key, changes);
+    }
+    changes.push(change);
+  }
+  state.pathChanges = canonical;
+}
+
 function finalizeTraceState(state) {
   const observations = [];
   const seenObservations = new Set();
@@ -1704,15 +1926,19 @@ function finalizeTraceState(state) {
       (event.kind === 'metadata' && event.follow);
     let followPath = null;
     if (needsFollow) {
-      const followed = resolveAbsoluteWithHistory(event.path, state, event.seq, {
-        followFinal: true,
-      });
-      if (followed.unresolved) {
-        return {
-          error: `cannot resolve followed path for ${event.path}: ${followed.unresolved}`,
-        };
+      if (typeof event.knownFollowPath === 'string') {
+        followPath = event.knownFollowPath;
+      } else {
+        const followed = resolveAbsoluteWithHistory(event.path, state, event.seq, {
+          followFinal: true,
+        });
+        if (followed.unresolved) {
+          return {
+            error: `cannot resolve followed path for ${event.path}: ${followed.unresolved}`,
+          };
+        }
+        followPath = followed.resolved;
       }
-      followPath = followed.resolved;
     }
     const observation = { path: event.path, kind: event.kind };
     if (event.kind === 'metadata') observation.follow = event.follow;
@@ -1743,15 +1969,19 @@ function finalizeTraceState(state) {
     }
     let followPath = null;
     if (event.follow) {
-      const followed = resolveAbsoluteWithHistory(event.path, state, event.seq, {
-        followFinal: true,
-      });
-      if (followed.unresolved) {
-        return {
-          error: `cannot resolve followed output path for ${event.path}: ${followed.unresolved}`,
-        };
+      if (typeof event.knownFollowPath === 'string') {
+        followPath = event.knownFollowPath;
+      } else {
+        const followed = resolveAbsoluteWithHistory(event.path, state, event.seq, {
+          followFinal: true,
+        });
+        if (followed.unresolved) {
+          return {
+            error: `cannot resolve followed output path for ${event.path}: ${followed.unresolved}`,
+          };
+        }
+        followPath = followed.resolved;
       }
-      followPath = followed.resolved;
     }
     const entry = {
       path: event.path,
@@ -1859,7 +2089,24 @@ export function parseTraceText(text, options = {}) {
     };
   }
 
-  const finalized = finalizeTraceState(state);
+  let finalized;
+  try {
+    canonicalizePathChanges(state);
+    finalized = finalizeTraceState(state);
+  } catch (error) {
+    const reason =
+      error instanceof TraceParseError
+        ? error.message
+        : `trace parse error: ${error?.message ?? String(error)}`;
+    return {
+      untraceable: true,
+      reason,
+      observations: [],
+      outputs: [],
+      followOutputs: [],
+      outputEvents: [],
+    };
+  }
   if (finalized.error) {
     return {
       untraceable: true,

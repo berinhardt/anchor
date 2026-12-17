@@ -1181,7 +1181,7 @@ test('reading both sides of a retargeted test symlink records both targets', (t)
   assert.equal(parseRunLine(fifth.stdout)[0].action, 'RUN');
 });
 
-test('ambiguous symlink mutation during a test fails closed without writing or keeping a record', (t) => {
+test('retargeting a preexisting symlink after reading records the target actually read', (t) => {
   if (skipWithoutTrace(t)) return;
   const dir = makeTempDir();
   const home = makeTempDir();
@@ -1193,22 +1193,148 @@ test('ambiguous symlink mutation during a test fails closed without writing or k
   fs.writeFileSync(path.join(dir, 'dep.txt'), 'dep-one');
   fs.symlinkSync('targetA', link);
   const command =
-    'cat link dep.txt >/dev/null && if [ -f trigger ]; then ln -sf targetB link; fi; printf x >> runs.txt';
+    'cat link dep.txt >/dev/null && ln -sf targetB link && printf x >> runs.txt';
   writeManifest(dir, { [command]: {} });
 
   const first = runAnchor(['--hash-time-ms', '0'], { cwd: dir, home });
   assert.equal(first.status, 0, first.stderr);
   assert.equal(parseRunLine(first.stdout)[0].status, 'PASS');
-  assert.equal(findCacheRecords(home).length, 1);
+  assert.doesNotMatch(first.stderr, /trace untraceable|dependency observation incomplete/i);
   assert.equal(fs.readFileSync(path.join(dir, 'runs.txt'), 'utf8'), 'x');
+  const firstRecord = readOnlyRecords(home)[0].record;
+  const aDep = findDependency(firstRecord, 'targetA');
+  assert.ok(aDep, 'expected actually read targetA dependency');
+  assert.equal(aDep.facets.content.sha256, cryptoHash('a-one'));
+  assert.equal(findDependency(firstRecord, 'targetB')?.facets?.content, undefined);
+  assert.equal(findDependency(firstRecord, 'link'), undefined);
 
-  fs.writeFileSync(path.join(dir, 'trigger'), 'go');
+  fs.rmSync(link, { force: true });
+  fs.symlinkSync('targetA', link);
   const second = runAnchor(['--hash-time-ms', '0'], { cwd: dir, home });
   assert.equal(second.status, 0, second.stderr);
-  const run = parseRunLine(second.stdout)[0];
-  assert.equal(run.action, 'RUN');
-  assert.equal(run.status, 'PASS');
-  assert.match(second.stderr, /anchor: warning: (?:trace untraceable|dependency observation incomplete)/i);
-  assert.equal(fs.readFileSync(path.join(dir, 'runs.txt'), 'utf8'), 'xx');
-  assert.equal(findCacheRecords(home).length, 0);
+  assert.equal(parseRunLine(second.stdout)[0].action, 'SKIP');
+
+  fs.writeFileSync(targetA, 'a-two');
+  const third = runAnchor(['--hash-time-ms', '0'], { cwd: dir, home });
+  assert.equal(third.status, 0, third.stderr);
+  assert.equal(parseRunLine(third.stdout)[0].action, 'RUN');
+  const updatedRecord = readOnlyRecords(home)[0].record;
+  assert.equal(
+    findDependency(updatedRecord, 'targetA').facets.content.sha256,
+    cryptoHash('a-two'),
+  );
+});
+
+test('output-only tests remain traceable when a created file is read and removed', (t) => {
+  if (skipWithoutTrace(t)) return;
+  const dir = makeTempDir();
+  const home = makeTempDir();
+  writeManifest(dir, {
+    'printf x > tmp && cat tmp >/dev/null && rm tmp': {},
+  });
+
+  const first = runAnchor(['--hash-time-ms', '0'], { cwd: dir, home });
+  assert.equal(first.status, 0, first.stderr);
+  const firstRun = parseRunLine(first.stdout)[0];
+  assert.equal(firstRun.action, 'RUN');
+  assert.equal(firstRun.status, 'PASS');
+  assert.doesNotMatch(first.stderr, /trace untraceable|dependency observation incomplete/i);
+  assert.equal(findCacheRecords(home).length, 1);
+
+  const second = runAnchor(['--hash-time-ms', '0'], { cwd: dir, home });
+  assert.equal(second.status, 0, second.stderr);
+  assert.equal(parseRunLine(second.stdout)[0].action, 'SKIP');
+});
+
+test('pre-existing regular files read then unlinked or renamed remain traceable', (t) => {
+  if (skipWithoutTrace(t)) return;
+  for (const suffix of ['rm dep.txt', 'mv dep.txt moved.txt']) {
+    const dir = makeTempDir();
+    const home = makeTempDir();
+    fs.writeFileSync(path.join(dir, 'dep.txt'), 'one');
+    writeManifest(dir, {
+      [`cat dep.txt >/dev/null && ${suffix}`]: {},
+    });
+
+    const result = runAnchor(['--hash-time-ms', '0'], { cwd: dir, home });
+    assert.equal(result.status, 0, result.stderr);
+    const run = parseRunLine(result.stdout)[0];
+    assert.equal(run.action, 'RUN');
+    assert.equal(run.status, 'PASS');
+    assert.doesNotMatch(result.stderr, /trace untraceable|dependency observation incomplete/i);
+    assert.equal(findCacheRecords(home).length, 1);
+  }
+});
+
+test('pre-existing symlink read then unlinked preserves the actually read target', (t) => {
+  if (skipWithoutTrace(t)) return;
+  const dir = makeTempDir();
+  const home = makeTempDir();
+  const target = path.join(dir, 'target.txt');
+  fs.writeFileSync(target, 'target-one');
+  fs.symlinkSync('target.txt', path.join(dir, 'link.txt'));
+  writeManifest(dir, {
+    'cat link.txt >/dev/null && rm link.txt': {},
+  });
+
+  const first = runAnchor(['--hash-time-ms', '0'], { cwd: dir, home });
+  assert.equal(first.status, 0, first.stderr);
+  const firstRun = parseRunLine(first.stdout)[0];
+  assert.equal(firstRun.status, 'PASS');
+  assert.doesNotMatch(first.stderr, /trace untraceable|dependency observation incomplete/i);
+  const record = readOnlyRecords(home)[0].record;
+  const targetDep = findDependency(record, 'target.txt');
+  assert.ok(targetDep, 'expected actually read target.txt dependency');
+  assert.equal(targetDep.facets.content.sha256, cryptoHash('target-one'));
+  assert.equal(findDependency(record, 'link.txt'), undefined);
+
+  fs.symlinkSync('target.txt', path.join(dir, 'link.txt'));
+  const second = runAnchor(['--hash-time-ms', '0'], { cwd: dir, home });
+  assert.equal(second.status, 0, second.stderr);
+  assert.equal(parseRunLine(second.stdout)[0].action, 'SKIP');
+
+  fs.writeFileSync(target, 'target-two');
+  const third = runAnchor(['--hash-time-ms', '0'], { cwd: dir, home });
+  assert.equal(third.status, 0, third.stderr);
+  assert.equal(parseRunLine(third.stdout)[0].action, 'RUN');
+});
+
+test('symlinked directory aliases resolve test symlink changes at syscall time', (t) => {
+  if (skipWithoutTrace(t)) return;
+  for (const command of [
+    'ln -s ../targetA symdir/link && cat symdir/link >/dev/null && ln -sf targetB symdir/link',
+    'ln -s ../targetA symdir/link && cat symdir/link >/dev/null && rm symdir/link',
+  ]) {
+    const dir = makeTempDir();
+    const home = makeTempDir();
+    fs.mkdirSync(path.join(dir, 'realdir'));
+    const targetA = path.join(dir, 'targetA');
+    const targetB = path.join(dir, 'realdir', 'targetB');
+    fs.writeFileSync(targetA, 'a-one');
+    fs.writeFileSync(targetB, 'b-one');
+    fs.symlinkSync('realdir', path.join(dir, 'symdir'));
+    writeManifest(dir, { [command]: {} });
+
+    const first = runAnchor(['--hash-time-ms', '0'], { cwd: dir, home });
+    assert.equal(first.status, 0, first.stderr);
+    const firstRun = parseRunLine(first.stdout)[0];
+    assert.equal(firstRun.status, 'PASS', command);
+    assert.doesNotMatch(first.stderr, /trace untraceable|dependency observation incomplete/i);
+    const record = readOnlyRecords(home)[0].record;
+    const aDep = findDependency(record, 'targetA');
+    assert.ok(aDep, `expected actually read targetA dependency for ${command}`);
+    assert.equal(aDep.facets.content.sha256, cryptoHash('a-one'));
+    assert.equal(findDependency(record, 'targetB')?.facets?.content, undefined);
+    assert.equal(findDependency(record, 'link'), undefined);
+
+    fs.rmSync(path.join(dir, 'symdir', 'link'), { force: true });
+    const second = runAnchor(['--hash-time-ms', '0'], { cwd: dir, home });
+    assert.equal(second.status, 0, second.stderr);
+    assert.equal(parseRunLine(second.stdout)[0].action, 'SKIP');
+
+    fs.writeFileSync(targetA, 'a-two');
+    const third = runAnchor(['--hash-time-ms', '0'], { cwd: dir, home });
+    assert.equal(third.status, 0, third.stderr);
+    assert.equal(parseRunLine(third.stdout)[0].action, 'RUN');
+  }
 });
