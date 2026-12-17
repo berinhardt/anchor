@@ -1189,8 +1189,10 @@ async function extractManifest(rawArgs) {
       }
     }
     const tools = [...toolPaths]
-      .sort()
-      .map((toolPath) => toolDetails(toolPath));
+      .map((toolPath) => toolDetails(toolPath))
+      .sort((left, right) =>
+        left.path < right.path ? -1 : left.path > right.path ? 1 : 0,
+      );
 
     const compileRecords = compiledEntries.map((compiled) => ({
       target: compiled.target.name,

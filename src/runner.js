@@ -289,6 +289,7 @@ export async function runManifest(options) {
       const observed = await observeEffectiveDependencies({
         traceObservations: traceResult.observations,
         traceOutputs: traceResult.outputs,
+        traceFollowOutputs: traceResult.followOutputs,
         declaredDependencies: entry.declaredDependencies,
         suppressedPaths: entry.suppressedPaths,
         repository,

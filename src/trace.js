@@ -617,11 +617,21 @@ function addObservation(state, rawPath, kind, options = {}) {
 function addOutput(state, rawPath, options = {}) {
   if (!rawPath) return;
   if (isExcludedPath(rawPath, state.excludedRoots)) return;
-  state.outputs.add(rawPath);
+  const existing = state.outputs.get(rawPath);
+  if (existing) {
+    if (options.follow) existing.follow = true;
+  } else {
+    state.outputs.set(rawPath, { follow: Boolean(options.follow) });
+  }
   if (options.parent) {
     const parent = path.dirname(rawPath);
     if (parent && parent !== rawPath && !isExcludedPath(parent, state.excludedRoots)) {
-      state.outputs.add(parent);
+      const existingParent = state.outputs.get(parent);
+      if (existingParent) {
+        existingParent.follow = existingParent.follow || Boolean(options.follow);
+      } else {
+        state.outputs.set(parent, { follow: Boolean(options.follow) });
+      }
     }
   }
 }
@@ -732,6 +742,7 @@ function handleOpen(record, parsed, proc, state, dirfdArg, pathArg, flagsArg) {
   if (createsOrTruncates) {
     addOutput(state, rawPath, {
       parent: flags.create || flags.tmpfile,
+      follow: !flags.nofollow,
     });
   }
 }
@@ -773,7 +784,7 @@ function handleWrite(record, args, proc, state) {
     return;
   }
   if (entry.kind !== 'file') return;
-  if (result.success) addOutput(state, entry.path);
+  if (result.success) addOutput(state, entry.path, { follow: true });
 }
 
 function handleFdMutation(record, args, proc, state) {
@@ -784,13 +795,16 @@ function handleFdMutation(record, args, proc, state) {
     return;
   }
   if (entry.kind !== 'file') return;
-  if (result.success) addOutput(state, entry.path);
+  if (result.success) addOutput(state, entry.path, { follow: true });
 }
 
 function handlePathMutation(record, rawPath, state, options = {}) {
   const result = parseResult(record.result);
   if (result.success) {
-    addOutput(state, rawPath, options);
+    addOutput(state, rawPath, {
+      parent: Boolean(options.parent),
+      follow: Boolean(options.follow),
+    });
   } else {
     recordPathFailure(state, rawPath, result, true);
   }
@@ -883,21 +897,30 @@ const PATH_MUTATION_SYSCALL_SPECS = new Map([
   ['unlinkat', { dirfdArg: 0, pathArg: 1, parent: true }],
   ['mkdirat', { dirfdArg: 0, pathArg: 1, parent: true }],
   ['mknodat', { dirfdArg: 0, pathArg: 1, parent: true }],
-  ['truncate', { pathArg: 0 }],
-  ['truncate64', { pathArg: 0 }],
-  ['chmod', { pathArg: 0 }],
-  ['chown', { pathArg: 0 }],
+  ['truncate', { pathArg: 0, follow: true }],
+  ['truncate64', { pathArg: 0, follow: true }],
+  ['chmod', { pathArg: 0, follow: true }],
+  ['chown', { pathArg: 0, follow: true }],
   ['lchown', { pathArg: 0 }],
-  ['utime', { pathArg: 0 }],
-  ['utimes', { pathArg: 0 }],
-  ['fchmodat', { dirfdArg: 0, pathArg: 1, flagsArg: 3, emptyUsesFd: true }],
-  ['fchmodat2', { dirfdArg: 0, pathArg: 1, flagsArg: 3, emptyUsesFd: true }],
-  ['fchownat', { dirfdArg: 0, pathArg: 1, flagsArg: 4, emptyUsesFd: true }],
+  ['utime', { pathArg: 0, follow: true }],
+  ['utimes', { pathArg: 0, follow: true }],
+  ['fchmodat', { dirfdArg: 0, pathArg: 1, flagsArg: 3, emptyUsesFd: true, follow: true }],
+  ['fchmodat2', { dirfdArg: 0, pathArg: 1, flagsArg: 3, emptyUsesFd: true, follow: true }],
+  ['fchownat', { dirfdArg: 0, pathArg: 1, flagsArg: 4, emptyUsesFd: true, follow: true }],
 ]);
 
 const EXEC_SYSCALL_SPECS = new Map([
-  ['execve', { pathArg: 0 }],
-  ['execveat', { dirfdArg: 0, pathArg: 1, flagsArg: 4, emptyUsesFd: true }],
+  ['execve', { pathArg: 0, ignoreErrors: ['ENOENT', 'ENOTDIR', 'EBADF', 'EFAULT'] }],
+  [
+    'execveat',
+    {
+      dirfdArg: 0,
+      pathArg: 1,
+      flagsArg: 4,
+      emptyUsesFd: true,
+      ignoreErrors: ['ENOENT', 'ENOTDIR', 'EBADF', 'EFAULT'],
+    },
+  ],
 ]);
 
 const SYMLINK_SYSCALL_SPECS = new Map([
@@ -916,7 +939,8 @@ function resolveSyscallPath(proc, state, args, result, spec, ignoreErrors = ['EB
       { emptyUsesFd: Boolean(spec.emptyUsesFd) },
     );
   } catch (error) {
-    if (!result.success && ignoreErrors.includes(result.error)) return null;
+    const effectiveIgnore = spec.ignoreErrors ?? ignoreErrors;
+    if (!result.success && effectiveIgnore.includes(result.error)) return null;
     throw error;
   }
 }
@@ -947,8 +971,14 @@ function processRecord(rawRecord, state) {
   if (mutationSpec) {
     const rawPath = resolveSyscallPath(proc, state, args, result, mutationSpec);
     if (rawPath === null) return;
+    let follow = Boolean(mutationSpec.follow);
+    if (follow && mutationSpec.flagsArg !== undefined) {
+      const flagsToken = args[mutationSpec.flagsArg] ?? '';
+      if (hasFlagToken(flagsToken, 'AT_SYMLINK_NOFOLLOW', 0x100)) follow = false;
+    }
     handlePathMutation(record, rawPath, state, {
       parent: Boolean(mutationSpec.parent),
+      follow,
     });
     return;
   }
@@ -993,7 +1023,7 @@ function processRecord(rawRecord, state) {
         path: rawPath,
         cloexec: flags.cloexec,
       });
-      addOutput(state, rawPath, { parent: true });
+      addOutput(state, rawPath, { parent: true, follow: true });
       return;
     }
     case 'close': {
@@ -1097,7 +1127,7 @@ function processRecord(rawRecord, state) {
       if (!entry) throw new TraceParseError(`mmap of unknown fd ${fdToken}`);
       if (entry.kind !== 'file') return;
       if (prot.includes('PROT_WRITE') && mapFlags.includes('MAP_SHARED')) {
-        addOutput(state, entry.path);
+        addOutput(state, entry.path, { follow: true });
       }
       return;
     }
@@ -1287,6 +1317,11 @@ function processRecord(rawRecord, state) {
     case 'utimensat':
     case 'futimesat': {
       let rawPath;
+      let follow = true;
+      if (name === 'utimensat') {
+        const flagsToken = args[3] ?? '';
+        if (hasFlagToken(flagsToken, 'AT_SYMLINK_NOFOLLOW', 0x100)) follow = false;
+      }
       try {
         if (args[1] === 'NULL') {
           const { entry } = lookupFdEntry(proc, args[0]);
@@ -1303,7 +1338,7 @@ function processRecord(rawRecord, state) {
         if (!result.success && (result.error === 'EFAULT' || result.error === 'EBADF')) return;
         throw error;
       }
-      handlePathMutation(record, rawPath, state);
+      handlePathMutation(record, rawPath, state, { follow });
       return;
     }
     case 'copy_file_range': {
@@ -1314,7 +1349,7 @@ function processRecord(rawRecord, state) {
       if (!outEntry) throw new TraceParseError(`copy_file_range unknown fd ${args[2]}`);
       if (result.value !== null && result.value > 0) {
         if (inEntry.kind === 'file') addObservation(state, inEntry.path, 'content');
-        if (outEntry.kind === 'file') addOutput(state, outEntry.path);
+        if (outEntry.kind === 'file') addOutput(state, outEntry.path, { follow: true });
       }
       return;
     }
@@ -1326,7 +1361,7 @@ function processRecord(rawRecord, state) {
       if (!inEntry) throw new TraceParseError(`sendfile unknown fd ${args[1]}`);
       if (result.value !== null && result.value > 0) {
         if (inEntry.kind === 'file') addObservation(state, inEntry.path, 'content');
-        if (outEntry.kind === 'file') addOutput(state, outEntry.path);
+        if (outEntry.kind === 'file') addOutput(state, outEntry.path, { follow: true });
       }
       return;
     }
@@ -1338,7 +1373,7 @@ function processRecord(rawRecord, state) {
       if (!outEntry) throw new TraceParseError(`splice unknown fd ${args[2]}`);
       if (result.value !== null && result.value > 0) {
         if (inEntry.kind === 'file') addObservation(state, inEntry.path, 'content');
-        if (outEntry.kind === 'file') addOutput(state, outEntry.path);
+        if (outEntry.kind === 'file') addOutput(state, outEntry.path, { follow: true });
       }
       return;
     }
@@ -1446,7 +1481,7 @@ export function parseTraceText(text, options = {}) {
     processes: new Map(),
     rootPid: null,
     observations: new Map(),
-    outputs: new Set(),
+    outputs: new Map(),
   };
   try {
     const lines = String(text ?? '').split(/\r?\n/);
@@ -1511,6 +1546,7 @@ export function parseTraceText(text, options = {}) {
       reason,
       observations: [],
       outputs: [],
+      followOutputs: [],
       syscallCount: 0,
     };
   }
@@ -1529,11 +1565,18 @@ export function parseTraceText(text, options = {}) {
       observations.push({ path: rawPath, kind: 'existence' });
     }
   }
+  const outputs = [];
+  const followOutputs = [];
+  for (const [rawPath, entry] of state.outputs) {
+    outputs.push(rawPath);
+    if (entry.follow) followOutputs.push(rawPath);
+  }
   return {
     untraceable: false,
     reason: null,
     observations,
-    outputs: [...state.outputs],
+    outputs,
+    followOutputs,
   };
 }
 
