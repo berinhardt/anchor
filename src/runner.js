@@ -290,6 +290,7 @@ export async function runManifest(options) {
         traceObservations: traceResult.observations,
         traceOutputs: traceResult.outputs,
         traceFollowOutputs: traceResult.followOutputs,
+        traceOutputEvents: traceResult.outputEvents,
         declaredDependencies: entry.declaredDependencies,
         suppressedPaths: entry.suppressedPaths,
         repository,
