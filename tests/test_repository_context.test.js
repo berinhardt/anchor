@@ -160,10 +160,12 @@ test('linked worktrees share cache records for repository-internal commands and 
   const home = makeTempDir();
   const repoRoot = fs.realpathSync(repo);
   const wt2Root = fs.realpathSync(worktree2);
+  const replacementMap = {
+    '.': [],
+    'dep.txt': ['dep.txt'],
+  };
   writeManifest(repo, {
-    [`cat '${repoRoot}/dep.txt' >/dev/null`]: {
-      'build/target': ['dep.txt'],
-    },
+    [`cat '${repoRoot}/dep.txt' >/dev/null`]: replacementMap,
   });
   const first = runAnchor(['--hash-time-ms', '0'], { cwd: repo, home });
   assert.equal(first.status, 0, first.stderr);
@@ -172,13 +174,11 @@ test('linked worktrees share cache records for repository-internal commands and 
   assert.equal(records.length, 1);
   const record = records[0].record;
   assert.equal(record.commandIdentity, "cat '<repo>/dep.txt' >/dev/null");
-  assert.deepEqual(record.dependencies.map((dependency) => dependency.path), ['dep.txt']);
+  assert.ok(record.dependencies.some((dependency) => dependency.path === 'dep.txt'));
   assert.match(records[0].file, new RegExp(`/${sha256Hex(canonicalPath(path.join(repo, '.git')))}/`));
 
   writeManifest(worktree2, {
-    [`cat '${wt2Root}/dep.txt' >/dev/null`]: {
-      'build/target': ['dep.txt'],
-    },
+    [`cat '${wt2Root}/dep.txt' >/dev/null`]: replacementMap,
   });
   const second = runAnchor(['--hash-time-ms', '0'], { cwd: worktree2, home });
   assert.equal(second.status, 0, second.stderr);
@@ -214,9 +214,11 @@ test('out-of-tree absolute paths remain literal and checkout-local across worktr
   assert.equal(parseRunLine(first.stdout)[0].action, 'RUN');
   const firstRecords = readOnlyRecords(home);
   assert.equal(firstRecords.length, 1);
-  assert.equal(
-    firstRecords[0].record.dependencies[0].path,
-    path.join(fs.realpathSync(outside1), 'script.sh'),
+  assert.ok(
+    firstRecords[0].record.dependencies.some(
+      (dependency) =>
+        dependency.path === path.join(fs.realpathSync(outside1), 'script.sh'),
+    ),
   );
 
   writeManifest(worktree2, {

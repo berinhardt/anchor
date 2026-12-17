@@ -77,6 +77,16 @@ export function canonicalPath(inputPath, baseDir = process.cwd()) {
   return canonicalPathInternal(resolved, new Set());
 }
 
+export function canonicalPathNoFollow(inputPath, baseDir = process.cwd()) {
+  const resolved = path.isAbsolute(inputPath)
+    ? path.resolve(inputPath)
+    : path.resolve(baseDir, inputPath);
+  const parent = path.dirname(resolved);
+  if (parent === resolved) return canonicalPathInternal(resolved, new Set());
+  const name = path.basename(resolved);
+  return path.resolve(canonicalPathInternal(parent, new Set()), name);
+}
+
 function isBoundaryBefore(command, index) {
   if (index === 0) return true;
   const previous = command[index - 1];
@@ -212,6 +222,10 @@ export function createRepositoryContext(manifestPath, options = {}) {
       return canonicalPath(inputPath, manifestDir);
     },
 
+    canonicalizeNoFollow(inputPath) {
+      return canonicalPathNoFollow(inputPath, manifestDir);
+    },
+
     toStorage(absPath) {
       const base = physicalRoot ?? canonicalManifestDir;
       const canonical = canonicalPath(
@@ -225,12 +239,25 @@ export function createRepositoryContext(manifestPath, options = {}) {
       return canonical;
     },
 
+    toStorageNoFollow(absPath) {
+      const base = physicalRoot ?? canonicalManifestDir;
+      const canonical = canonicalPathNoFollow(
+        path.isAbsolute(absPath) ? absPath : path.resolve(base, absPath),
+        base,
+      );
+      if (inGit && isInside(canonical, physicalRoot)) {
+        const relative = path.relative(physicalRoot, canonical);
+        return relative === '' ? '.' : toPosix(relative);
+      }
+      return canonical;
+    },
+
     fromStorage(storage) {
       if (path.isAbsolute(storage)) {
-        return canonicalPath(storage);
+        return canonicalPathNoFollow(storage);
       }
       const base = physicalRoot ?? canonicalManifestDir;
-      return canonicalPath(path.resolve(base, storage), base);
+      return canonicalPathNoFollow(path.resolve(base, storage), base);
     },
 
     get manifestStorageForm() {

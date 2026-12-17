@@ -1,0 +1,1719 @@
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { performance } from 'node:perf_hooks';
+
+// Strace classes cover every path-based syscall plus descriptor and process
+// operations. The explicit io_uring syscalls have no file descriptor argument
+// at entry and are declared separately so they are always observed and then
+// rejected by the fail-closed parser.
+export const TRACE_FILTER =
+  '%file,%desc,%process,io_uring_setup,io_uring_enter,io_uring_register,getcwd';
+
+const STRACE_COMMON_ARGS = ['-f', '-qq', '-s', '8192'];
+
+const MODELED_SYSCALLS = new Set([
+  'open',
+  'openat',
+  'openat2',
+  'creat',
+  'close',
+  'close_range',
+  'dup',
+  'dup2',
+  'dup3',
+  'fcntl',
+  'read',
+  'pread64',
+  'readv',
+  'preadv',
+  'preadv2',
+  'write',
+  'pwrite64',
+  'writev',
+  'pwritev',
+  'pwritev2',
+  'mmap',
+  'stat',
+  'lstat',
+  'fstat',
+  'newfstatat',
+  'statx',
+  'statfs',
+  'statfs64',
+  'access',
+  'faccessat',
+  'faccessat2',
+  'readlink',
+  'readlinkat',
+  'execve',
+  'execveat',
+  'chdir',
+  'fchdir',
+  'getcwd',
+  'clone',
+  'clone3',
+  'fork',
+  'vfork',
+  'getdents',
+  'getdents64',
+  'unlink',
+  'unlinkat',
+  'rename',
+  'renameat',
+  'renameat2',
+  'mkdir',
+  'mkdirat',
+  'rmdir',
+  'chmod',
+  'fchmod',
+  'fchmodat',
+  'fchmodat2',
+  'chown',
+  'lchown',
+  'fchown',
+  'fchownat',
+  'utime',
+  'utimes',
+  'utimensat',
+  'futimesat',
+  'futimens',
+  'truncate',
+  'truncate64',
+  'ftruncate',
+  'ftruncate64',
+  'link',
+  'linkat',
+  'symlink',
+  'symlinkat',
+  'mknod',
+  'mknodat',
+  'fallocate',
+  'copy_file_range',
+  'sendfile',
+  'splice',
+  'tee',
+  'ioctl',
+  'pipe',
+  'pipe2',
+  'socket',
+  'socketpair',
+  'accept',
+  'accept4',
+  'eventfd',
+  'eventfd2',
+  'timerfd_create',
+  'signalfd',
+  'signalfd4',
+  'memfd_create',
+  'epoll_create',
+  'epoll_create1',
+  'inotify_init',
+  'inotify_init1',
+]);
+
+const DANGEROUS_SYSCALLS = new Set([
+  'io_uring_setup',
+  'io_uring_enter',
+  'io_uring_register',
+  'open_by_handle_at',
+  'name_to_handle_at',
+]);
+
+// Syscalls that do not themselves read, probe, list, or mutate filesystem
+// state. Unknown syscalls are rejected fail-closed; this list only admits
+// process/signal/memory/anonymous-descriptor plumbing emitted by the traced
+// classes.
+const BENIGN_SYSCALLS = new Set([
+  'wait4',
+  'waitid',
+  'waitpid',
+  'exit',
+  'exit_group',
+  'kill',
+  'tgkill',
+  'tkill',
+  'rt_sigaction',
+  'rt_sigprocmask',
+  'rt_sigreturn',
+  'rt_sigsuspend',
+  'rt_sigpending',
+  'rt_sigtimedwait',
+  'sigaltstack',
+  'futex',
+  'sched_yield',
+  'sched_getaffinity',
+  'sched_setaffinity',
+  'sched_getparam',
+  'sched_getscheduler',
+  'getpid',
+  'getppid',
+  'gettid',
+  'getuid',
+  'geteuid',
+  'getgid',
+  'getegid',
+  'set_tid_address',
+  'set_robust_list',
+  'rseq',
+  'prctl',
+  'arch_prctl',
+  'getrlimit',
+  'setrlimit',
+  'prlimit64',
+  'getrusage',
+  'times',
+  'sysinfo',
+  'uname',
+  'getrandom',
+  'clock_gettime',
+  'clock_getres',
+  'clock_nanosleep',
+  'nanosleep',
+  'restart_syscall',
+  'gettimeofday',
+  'time',
+  'capget',
+  'capset',
+  'getcpu',
+  'setitimer',
+  'getitimer',
+  'alarm',
+  'brk',
+  'mmap',
+  'munmap',
+  'mprotect',
+  'mremap',
+  'madvise',
+  'mlock',
+  'munlock',
+  'mincore',
+  'membarrier',
+  'msync',
+  'lseek',
+  'llseek',
+  'poll',
+  'ppoll',
+  'select',
+  'pselect6',
+  'epoll_ctl',
+  'epoll_wait',
+  'epoll_pwait',
+  'epoll_pwait2',
+  'eventfd',
+  'eventfd2',
+  'pipe',
+  'pipe2',
+  'socket',
+  'socketpair',
+  'connect',
+  'bind',
+  'listen',
+  'accept',
+  'accept4',
+  'sendto',
+  'recvfrom',
+  'sendmsg',
+  'recvmsg',
+  'sendmmsg',
+  'recvmmsg',
+  'shutdown',
+  'getsockopt',
+  'setsockopt',
+  'getsockname',
+  'getpeername',
+  'fsync',
+  'fdatasync',
+  'sync',
+  'syncfs',
+  'fadvise64',
+  'flock',
+  'signalfd',
+  'signalfd4',
+  'timerfd_create',
+  'timerfd_settime',
+  'timerfd_gettime',
+  'epoll_create',
+  'epoll_create1',
+  'inotify_init',
+  'inotify_init1',
+  'getcwd',
+  'uname',
+  'umask',
+  'getpgid',
+  'getpgrp',
+  'setpgid',
+  'setsid',
+  'getpgrp',
+  'rt_sigqueueinfo',
+  'tgkill',
+  'pidfd_open',
+]);
+
+class TraceParseError extends Error {}
+
+function isPseudoOrDeleted(rawPath) {
+  if (rawPath.includes(' (deleted)')) return true;
+  for (const prefix of ['/proc', '/sys', '/dev']) {
+    if (rawPath === prefix || rawPath.startsWith(`${prefix}/`)) return true;
+  }
+  return false;
+}
+
+function isExcludedPath(rawPath, excludedRoots) {
+  if (isPseudoOrDeleted(rawPath)) return true;
+  for (const root of excludedRoots) {
+    if (rawPath === root || rawPath.startsWith(`${root}${path.sep}`)) return true;
+  }
+  return false;
+}
+
+function parseCString(token) {
+  const value = token.trim();
+  if (value === 'NULL') return null;
+  if (!value.startsWith('"')) {
+    throw new TraceParseError(`expected quoted path string, got ${value}`);
+  }
+  const bytes = [];
+  let index = 1;
+  let closed = false;
+  while (index < value.length) {
+    const character = value[index];
+    if (character === '"') {
+      closed = true;
+      index += 1;
+      break;
+    }
+    if (character === '\\') {
+      index += 1;
+      if (index >= value.length) throw new TraceParseError(`truncated escape in ${value}`);
+      const escaped = value[index];
+      const simple = {
+        n: 0x0a,
+        r: 0x0d,
+        t: 0x09,
+        v: 0x0b,
+        f: 0x0c,
+        a: 0x07,
+        b: 0x08,
+        e: 0x1b,
+        '\\': 0x5c,
+        '"': 0x22,
+        "'": 0x27,
+        '?': 0x3f,
+      };
+      if (Object.hasOwn(simple, escaped)) {
+        bytes.push(simple[escaped]);
+        index += 1;
+        continue;
+      }
+      if (escaped === 'x' || escaped === 'X') {
+        index += 1;
+        let hex = '';
+        while (hex.length < 2 && index < value.length && /[0-9a-fA-F]/.test(value[index])) {
+          hex += value[index];
+          index += 1;
+        }
+        if (hex.length === 0) throw new TraceParseError(`bad hex escape in ${value}`);
+        bytes.push(Number.parseInt(hex, 16));
+        continue;
+      }
+      if (/[0-7]/.test(escaped)) {
+        let octal = '';
+        while (octal.length < 3 && index < value.length && /[0-7]/.test(value[index])) {
+          octal += value[index];
+          index += 1;
+        }
+        bytes.push(Number.parseInt(octal, 8));
+        continue;
+      }
+      for (const byte of Buffer.from(escaped, 'utf8')) bytes.push(byte);
+      index += 1;
+      continue;
+    }
+    for (const byte of Buffer.from(character, 'utf8')) bytes.push(byte);
+    index += 1;
+  }
+  if (!closed) throw new TraceParseError(`unterminated quoted string in ${value}`);
+  const trailing = value.slice(index).trim();
+  if (trailing !== '') throw new TraceParseError(`unexpected text after path string: ${value}`);
+  return Buffer.from(bytes).toString('utf8');
+}
+
+function splitTopLevelArgs(argsText) {
+  const args = [];
+  let current = '';
+  let depth = 0;
+  let inString = false;
+  for (let index = 0; index < argsText.length; index += 1) {
+    const character = argsText[index];
+    if (inString) {
+      current += character;
+      if (character === '\\') {
+        index += 1;
+        if (index < argsText.length) current += argsText[index];
+      } else if (character === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (character === '"') {
+      inString = true;
+      current += character;
+      continue;
+    }
+    if (character === '(' || character === '[' || character === '{') {
+      depth += 1;
+      current += character;
+      continue;
+    }
+    if (character === ')' || character === ']' || character === '}') {
+      depth -= 1;
+      current += character;
+      continue;
+    }
+    if (character === ',' && depth === 0) {
+      args.push(current.trim());
+      current = '';
+      continue;
+    }
+    current += character;
+  }
+  if (current.trim() !== '' || argsText.trim() === '') args.push(current.trim());
+  return args;
+}
+
+function parseCompletedRecord(text) {
+  const openIndex = text.indexOf('(');
+  if (openIndex <= 0) throw new TraceParseError(`malformed syscall line: ${text}`);
+  const name = text.slice(0, openIndex).trim();
+  if (!/^[a-zA-Z0-9_]+$/.test(name)) {
+    throw new TraceParseError(`invalid syscall name in line: ${text}`);
+  }
+  let depth = 0;
+  let inString = false;
+  let closeIndex = -1;
+  for (let index = openIndex; index < text.length; index += 1) {
+    const character = text[index];
+    if (inString) {
+      if (character === '\\') {
+        index += 1;
+      } else if (character === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (character === '"') {
+      inString = true;
+      continue;
+    }
+    if (character === '(') depth += 1;
+    else if (character === ')') {
+      depth -= 1;
+      if (depth === 0) {
+        closeIndex = index;
+        break;
+      }
+    }
+  }
+  if (closeIndex === -1) throw new TraceParseError(`unterminated syscall line: ${text}`);
+  const argsText = text.slice(openIndex + 1, closeIndex);
+  const rest = text.slice(closeIndex + 1).trim();
+  if (!rest.startsWith('=')) {
+    throw new TraceParseError(`missing syscall result in line: ${text}`);
+  }
+  const result = rest.slice(1).trim();
+  return { name, args: splitTopLevelArgs(argsText), result };
+}
+
+function parseResult(resultText) {
+  const trimmed = resultText.trim();
+  if (trimmed === '?' || trimmed.startsWith('?')) {
+    return { success: false, unknown: true, value: null, error: null };
+  }
+  if (trimmed.startsWith('-')) {
+    const match = /^-1\s+(E[A-Z0-9]+)/.exec(trimmed);
+    return {
+      success: false,
+      unknown: false,
+      value: null,
+      error: match ? match[1] : 'ERROR',
+    };
+  }
+  const token = trimmed.split(/[\s,]/)[0];
+  if (/^\d+$/.test(token)) {
+    return { success: true, unknown: false, value: Number(token), error: null };
+  }
+  if (/^0x[0-9a-fA-F]+$/.test(token)) {
+    return { success: true, unknown: false, value: null, error: null };
+  }
+  // Results such as `read(...) = 0` or `open(...) = 3` are numeric; pointers
+  // and other non-error values are success.
+  return { success: !trimmed.startsWith('-'), unknown: false, value: null, error: null };
+}
+
+function parseFd(token) {
+  const value = token.trim();
+  if (value === 'AT_FDCWD' || value === '-100') return -100;
+  if (/^-?\d+$/.test(value)) return Number(value);
+  if (/^0x[0-9a-fA-F]+$/.test(value)) return Number.parseInt(value, 16);
+  throw new TraceParseError(`invalid fd argument: ${token}`);
+}
+
+function hasFlagToken(token, name, bit) {
+  if (!token) return false;
+  if (token.split('|').some((part) => part.trim() === name)) return true;
+  if (bit !== undefined) {
+    for (const part of token.split('|')) {
+      const trimmed = part.trim();
+      let numeric = null;
+      if (/^0x[0-9a-fA-F]+$/.test(trimmed)) numeric = Number.parseInt(trimmed, 16);
+      else if (/^\d+$/.test(trimmed)) numeric = Number(trimmed);
+      if (numeric !== null && (numeric & bit) === bit) return true;
+    }
+  }
+  return false;
+}
+
+const O_FLAGS = {
+  O_WRONLY: 0o1,
+  O_RDWR: 0o2,
+  O_CREAT: 0o100,
+  O_TRUNC: 0o1000,
+  O_APPEND: 0o2000,
+  O_DIRECTORY: 0o200000,
+  O_NOFOLLOW: 0o400000,
+  O_CLOEXEC: 0o2000000,
+  O_TMPFILE: 0o20200000,
+  O_PATH: 0o10000000,
+};
+
+function parseOpenFlags(flagsToken) {
+  const tokens = String(flagsToken ?? '')
+    .split('|')
+    .map((part) => part.trim());
+  let accessMode = 0;
+  let create = false;
+  let trunc = false;
+  let append = false;
+  let tmpfile = false;
+  let cloexec = false;
+  let directory = false;
+  let pathOnly = false;
+  let nofollow = false;
+  for (const token of tokens) {
+    if (token === 'O_WRONLY') accessMode = 1;
+    else if (token === 'O_RDWR') accessMode = 2;
+    else if (token === 'O_RDONLY') accessMode = 0;
+    else if (token === 'O_CREAT') create = true;
+    else if (token === 'O_TRUNC') trunc = true;
+    else if (token === 'O_APPEND') append = true;
+    else if (token === 'O_TMPFILE') tmpfile = true;
+    else if (token === 'O_CLOEXEC') cloexec = true;
+    else if (token === 'O_DIRECTORY') directory = true;
+    else if (token === 'O_PATH') pathOnly = true;
+    else if (token === 'O_NOFOLLOW') nofollow = true;
+    else if (/^0x[0-9a-fA-F]+$/.test(token) || /^\d+$/.test(token)) {
+      const numeric = /^0x/i.test(token) ? Number.parseInt(token, 16) : Number(token);
+      const mode = numeric & 3;
+      if (mode === 1 || mode === 2) accessMode = mode;
+      if (numeric & O_FLAGS.O_CREAT) create = true;
+      if (numeric & O_FLAGS.O_TRUNC) trunc = true;
+      if (numeric & O_FLAGS.O_APPEND) append = true;
+      if (numeric & O_FLAGS.O_DIRECTORY) directory = true;
+      if (numeric & O_FLAGS.O_CLOEXEC) cloexec = true;
+      if (numeric & O_FLAGS.O_PATH) pathOnly = true;
+      if (numeric & O_FLAGS.O_NOFOLLOW) nofollow = true;
+      if ((numeric & O_FLAGS.O_TMPFILE) === O_FLAGS.O_TMPFILE) tmpfile = true;
+    }
+  }
+  return {
+    accessMode,
+    create,
+    trunc,
+    append,
+    tmpfile,
+    cloexec,
+    directory,
+    pathOnly,
+    nofollow,
+  };
+}
+
+function parseCloneFlags(text) {
+  const args = splitTopLevelArgs(text);
+  let flagsToken = null;
+  for (const arg of args) {
+    const match = /flags=([^,\s}]+)/.exec(arg);
+    if (match) {
+      flagsToken = match[1];
+      break;
+    }
+  }
+  if (flagsToken === null) {
+    // Old strace output can display clone flags as the first argument directly.
+    const first = args[0]?.trim();
+    if (first && (first.startsWith('0x') || /^\d+$/.test(first) || first.includes('CLONE_'))) {
+      flagsToken = first;
+    }
+  }
+  if (flagsToken === null) {
+    throw new TraceParseError(`cannot parse clone flags from ${text}`);
+  }
+  let sharedFs = false;
+  let sharedFiles = false;
+  for (const part of flagsToken.split('|')) {
+    const token = part.trim();
+    if (token === 'CLONE_FS') sharedFs = true;
+    else if (token === 'CLONE_FILES') sharedFiles = true;
+    else if (/^0x[0-9a-fA-F]+$/.test(token) || /^\d+$/.test(token)) {
+      const numeric = /^0x/i.test(token) ? Number.parseInt(token, 16) : Number(token);
+      if (numeric & 0x200) sharedFs = true;
+      if (numeric & 0x400) sharedFiles = true;
+    }
+  }
+  return { sharedFs, sharedFiles };
+}
+
+function createRootProc(initialCwd) {
+  return {
+    fs: { cwd: path.resolve(initialCwd) },
+    files: {
+      fds: new Map([
+        [0, { kind: 'inherited' }],
+        [1, { kind: 'inherited' }],
+        [2, { kind: 'inherited' }],
+      ]),
+    },
+  };
+}
+
+function addObservation(state, rawPath, kind, options = {}) {
+  if (!rawPath || isExcludedPath(rawPath, state.excludedRoots)) return;
+  let entry = state.observations.get(rawPath);
+  if (!entry) {
+    entry = {
+      content: false,
+      metadataFollow: false,
+      metadataNoFollow: false,
+      directory: false,
+      existence: false,
+    };
+    state.observations.set(rawPath, entry);
+  }
+  if (kind === 'metadata') {
+    if (options.follow === false) entry.metadataNoFollow = true;
+    else entry.metadataFollow = true;
+  } else if (kind === 'content') {
+    entry.content = true;
+  } else if (kind === 'directory') {
+    entry.directory = true;
+  } else if (kind === 'existence') {
+    entry.existence = true;
+  }
+}
+
+function addOutput(state, rawPath, options = {}) {
+  if (!rawPath) return;
+  if (isExcludedPath(rawPath, state.excludedRoots)) return;
+  state.outputs.add(rawPath);
+  if (options.parent) {
+    const parent = path.dirname(rawPath);
+    if (parent && parent !== rawPath && !isExcludedPath(parent, state.excludedRoots)) {
+      state.outputs.add(parent);
+    }
+  }
+}
+
+function getProc(pid, state) {
+  let proc = state.processes.get(pid);
+  if (proc) return proc;
+  if (state.rootPid === null) {
+    state.rootPid = pid;
+    proc = createRootProc(state.initialCwd);
+    state.processes.set(pid, proc);
+    return proc;
+  }
+  throw new TraceParseError(`untracked process ${pid}`);
+}
+
+function lookupFdEntry(proc, fdToken) {
+  const fd = parseFd(fdToken);
+  return { fd, entry: proc.files.fds.get(fd) };
+}
+
+function resolvePath(proc, state, dirfdToken, pathToken, flagsToken, options = {}) {
+  const rawString = parseCString(pathToken);
+  if (rawString === null) {
+    throw new TraceParseError('NULL path argument');
+  }
+  if (rawString === '') {
+    const emptyAllowed =
+      options.emptyUsesFd ||
+      hasFlagToken(flagsToken, 'AT_EMPTY_PATH', 0x1000) ||
+      hasFlagToken(flagsToken, 'AT_EMPTY_PATH');
+    if (!emptyAllowed) throw new TraceParseError('empty path without AT_EMPTY_PATH');
+    const { entry } = lookupFdEntry(proc, dirfdToken);
+    if (!entry || entry.kind !== 'file') {
+      throw new TraceParseError(`unresolved empty-path fd ${dirfdToken}`);
+    }
+    return entry.path;
+  }
+  if (path.isAbsolute(rawString)) return path.resolve(rawString);
+  let base;
+  if (
+    dirfdToken === undefined ||
+    dirfdToken === null ||
+    dirfdToken === 'AT_FDCWD' ||
+    dirfdToken === '-100'
+  ) {
+    base = proc.fs.cwd;
+  } else {
+    const { entry } = lookupFdEntry(proc, dirfdToken);
+    if (!entry) throw new TraceParseError(`unresolved dirfd ${dirfdToken}`);
+    if (entry.kind !== 'file') {
+      throw new TraceParseError(`unresolved ${entry.kind} dirfd ${dirfdToken}`);
+    }
+    base = entry.path;
+  }
+  return path.resolve(base, rawString);
+}
+
+function recordPathFailure(state, rawPath, result, follow) {
+  if (result.error === 'ENOENT' || result.error === 'ENOTDIR') {
+    addObservation(state, rawPath, 'existence');
+  } else if (
+    result.error === 'EACCES' ||
+    result.error === 'EPERM' ||
+    result.error === 'ELOOP'
+  ) {
+    addObservation(state, rawPath, 'metadata', { follow });
+  }
+}
+
+function fdPathForResult(proc, fdToken, state, { allowNonFile = false } = {}) {
+  const { entry } = lookupFdEntry(proc, fdToken);
+  if (!entry) {
+    throw new TraceParseError(`unknown fd ${fdToken}`);
+  }
+  if (entry.kind !== 'file') {
+    if (allowNonFile) return null;
+    return null;
+  }
+  return entry.path;
+}
+
+function handleOpen(record, parsed, proc, state, dirfdArg, pathArg, flagsArg) {
+  const result = parseResult(record.result);
+  const flags = parseOpenFlags(flagsArg);
+  let rawPath;
+  try {
+    rawPath = resolvePath(proc, state, dirfdArg, pathArg, flagsArg);
+  } catch (error) {
+    if (!result.success && (result.error === 'EBADF' || result.error === 'EFAULT')) return;
+    throw error;
+  }
+  if (!result.success) {
+    recordPathFailure(state, rawPath, result, true);
+    return;
+  }
+  if (result.value === null) throw new TraceParseError('open result is not an fd');
+  proc.files.fds.set(result.value, {
+    kind: 'file',
+    path: rawPath,
+    cloexec: flags.cloexec,
+  });
+  if (isExcludedPath(rawPath, state.excludedRoots)) return;
+  if (!flags.directory && !flags.pathOnly && (flags.accessMode === 0 || flags.accessMode === 2)) {
+    addObservation(state, rawPath, 'content');
+  }
+  const createsOrTruncates =
+    flags.trunc || flags.tmpfile || (flags.create && flags.accessMode === 1);
+  if (createsOrTruncates) {
+    addOutput(state, rawPath, {
+      parent: flags.create || flags.tmpfile,
+    });
+  }
+}
+
+function handleProbe(record, parsed, proc, state, rawPath, follow, kind = 'metadata') {
+  const result = parseResult(record.result);
+  if (result.success) {
+    addObservation(state, rawPath, kind, { follow });
+    return;
+  }
+  if (kind === 'metadata') {
+    if (result.error === 'ENOENT' || result.error === 'ENOTDIR') {
+      addObservation(state, rawPath, 'existence');
+    } else if (result.error === 'EINVAL' && !follow) {
+      addObservation(state, rawPath, 'metadata', { follow: false });
+    } else {
+      recordPathFailure(state, rawPath, result, follow);
+    }
+  }
+}
+
+function handleRead(record, args, proc, state) {
+  const result = parseResult(record.result);
+  const { fd, entry } = lookupFdEntry(proc, args[0]);
+  if (!entry) {
+    if (result.success) throw new TraceParseError(`read from unknown fd ${args[0]}`);
+    return;
+  }
+  if (entry.kind !== 'file') return;
+  if (result.success) addObservation(state, entry.path, 'content');
+  void fd;
+}
+
+function handleWrite(record, args, proc, state) {
+  const result = parseResult(record.result);
+  const { entry } = lookupFdEntry(proc, args[0]);
+  if (!entry) {
+    if (result.success) throw new TraceParseError(`write to unknown fd ${args[0]}`);
+    return;
+  }
+  if (entry.kind !== 'file') return;
+  if (result.success) addOutput(state, entry.path);
+}
+
+function handleFdMutation(record, args, proc, state) {
+  const result = parseResult(record.result);
+  const { entry } = lookupFdEntry(proc, args[0]);
+  if (!entry) {
+    if (result.success) throw new TraceParseError(`mutation on unknown fd ${args[0]}`);
+    return;
+  }
+  if (entry.kind !== 'file') return;
+  if (result.success) addOutput(state, entry.path);
+}
+
+function handlePathMutation(record, rawPath, state, options = {}) {
+  const result = parseResult(record.result);
+  if (result.success) {
+    addOutput(state, rawPath, options);
+  } else {
+    recordPathFailure(state, rawPath, result, true);
+  }
+}
+
+function handleProbeSyscall(record, args, proc, state, spec) {
+  const result = parseResult(record.result);
+  const {
+    dirfdArg,
+    pathArg,
+    flagsArg,
+    follow = true,
+    kind = 'metadata',
+    emptyUsesFd = false,
+  } = spec;
+  let rawPath;
+  try {
+    rawPath = resolvePath(
+      proc,
+      state,
+      dirfdArg === undefined ? undefined : args[dirfdArg],
+      args[pathArg],
+      flagsArg === undefined ? '' : args[flagsArg],
+      { emptyUsesFd },
+    );
+  } catch (error) {
+    if (!result.success && (result.error === 'EBADF' || result.error === 'EFAULT')) return;
+    throw error;
+  }
+  let effectiveFollow = follow;
+  if (flagsArg !== undefined) {
+    const flagsToken = args[flagsArg] ?? '';
+    if (
+      hasFlagToken(flagsToken, 'AT_SYMLINK_NOFOLLOW', 0x100) ||
+      hasFlagToken(flagsToken, 'AT_SYMLINK_NOFOLLOW')
+    ) {
+      effectiveFollow = false;
+    }
+  }
+  handleProbe(record, null, proc, state, rawPath, effectiveFollow, kind);
+}
+
+function handleClone(record, parsed, proc, state) {
+  const result = parseResult(record.result);
+  if (!result.success) return;
+  if (result.value === null) throw new TraceParseError('clone result is not a pid');
+  const childPid = result.value;
+  let sharing;
+  if (parsed.name === 'fork' || parsed.name === 'vfork') {
+    sharing = { sharedFs: false, sharedFiles: false };
+  } else {
+    sharing = parseCloneFlags(parsed.args.join(','));
+  }
+  const childFs = sharing.sharedFs ? proc.fs : { cwd: proc.fs.cwd };
+  const childFiles = sharing.sharedFiles
+    ? proc.files
+    : { fds: new Map(proc.files.fds) };
+  const existing = state.processes.get(childPid);
+  if (existing) throw new TraceParseError(`duplicate process id ${childPid}`);
+  state.processes.set(childPid, { fs: childFs, files: childFiles });
+}
+
+function handleRename(record, oldPath, newPath, state) {
+  const result = parseResult(record.result);
+  if (result.success) {
+    addOutput(state, oldPath, { parent: true });
+    addOutput(state, newPath, { parent: true });
+  } else {
+    recordPathFailure(state, oldPath, result, true);
+  }
+}
+
+function processRecord(rawRecord, state) {
+  const named = parseCompletedRecord(rawRecord.text);
+  const name = named.name;
+  const args = named.args;
+  const record = { ...rawRecord, result: named.result };
+
+  if (DANGEROUS_SYSCALLS.has(name)) {
+    throw new TraceParseError(`untraceable syscall ${name}`);
+  }
+  if (!MODELED_SYSCALLS.has(name)) {
+    if (BENIGN_SYSCALLS.has(name)) return;
+    throw new TraceParseError(`unmodeled syscall ${name}`);
+  }
+
+  const proc = getProc(rawRecord.pid, state);
+  const result = parseResult(record.result);
+
+  switch (name) {
+    case 'open':
+      handleOpen(record, named, proc, state, undefined, args[0], args[1]);
+      return;
+    case 'openat':
+      handleOpen(record, named, proc, state, args[0], args[1], args[2]);
+      return;
+    case 'openat2': {
+      const how = args[2] ?? '';
+      const flagsMatch = /flags=([^,}\s]+)/.exec(how);
+      handleOpen(
+        record,
+        named,
+        proc,
+        state,
+        args[0],
+        args[1],
+        flagsMatch ? flagsMatch[1] : '',
+      );
+      return;
+    }
+    case 'creat': {
+      const flags = parseOpenFlags('O_WRONLY|O_CREAT|O_TRUNC');
+      let rawPath;
+      try {
+        rawPath = resolvePath(proc, state, undefined, args[0], '');
+      } catch (error) {
+        if (!result.success && (result.error === 'EBADF' || result.error === 'EFAULT')) return;
+        throw error;
+      }
+      if (!result.success) {
+        recordPathFailure(state, rawPath, result, true);
+        return;
+      }
+      if (result.value === null) throw new TraceParseError('creat result is not an fd');
+      proc.files.fds.set(result.value, {
+        kind: 'file',
+        path: rawPath,
+        cloexec: flags.cloexec,
+      });
+      addOutput(state, rawPath, { parent: true });
+      return;
+    }
+    case 'close': {
+      const fd = parseFd(args[0]);
+      proc.files.fds.delete(fd);
+      return;
+    }
+    case 'close_range': {
+      const first = parseFd(args[0]);
+      const last = parseFd(args[1]);
+      const flagsToken = args[2] ?? '0';
+      const onlyCloexec = hasFlagToken(flagsToken, 'CLOSE_RANGE_CLOEXEC', 4);
+      for (const [fd, entry] of [...proc.files.fds.entries()]) {
+        if (fd < first || fd > last) continue;
+        if (onlyCloexec) {
+          if (entry.kind === 'file') {
+            proc.files.fds.set(fd, { ...entry, cloexec: true });
+          }
+        } else {
+          proc.files.fds.delete(fd);
+        }
+      }
+      return;
+    }
+    case 'dup': {
+      if (!result.success) return;
+      const { entry } = lookupFdEntry(proc, args[0]);
+      if (!entry) throw new TraceParseError(`dup of unknown fd ${args[0]}`);
+      if (result.value === null) throw new TraceParseError('dup result is not an fd');
+      proc.files.fds.set(result.value, { ...entry, cloexec: false });
+      return;
+    }
+    case 'dup2': {
+      if (!result.success) return;
+      const { fd: oldFd, entry } = lookupFdEntry(proc, args[0]);
+      if (!entry) throw new TraceParseError(`dup2 of unknown fd ${args[0]}`);
+      const newFd = parseFd(args[1]);
+      if (oldFd !== newFd) {
+        proc.files.fds.set(newFd, { ...entry, cloexec: false });
+      }
+      return;
+    }
+    case 'dup3': {
+      if (!result.success) return;
+      const { fd: oldFd, entry } = lookupFdEntry(proc, args[0]);
+      if (!entry) throw new TraceParseError(`dup3 of unknown fd ${args[0]}`);
+      const newFd = parseFd(args[1]);
+      const cloexec = hasFlagToken(args[2] ?? '', 'O_CLOEXEC', 0o2000000);
+      if (oldFd !== newFd) {
+        proc.files.fds.set(newFd, { ...entry, cloexec });
+      }
+      return;
+    }
+    case 'fcntl': {
+      const { fd, entry } = lookupFdEntry(proc, args[0]);
+      if (!entry) {
+        if (!result.success) return;
+        if (args[1]?.includes('F_DUPFD') || /^\d+$/.test(args[1] ?? '')) {
+          throw new TraceParseError(`fcntl on unknown fd ${args[0]}`);
+        }
+        return;
+      }
+      const cmd = args[1] ?? '';
+      if (cmd.includes('F_DUPFD')) {
+        if (!result.success) return;
+        if (result.value === null) throw new TraceParseError('fcntl duplicate result is not an fd');
+        proc.files.fds.set(result.value, {
+          ...entry,
+          cloexec: cmd.includes('F_DUPFD_CLOEXEC'),
+        });
+      } else if (cmd.includes('F_SETFD')) {
+        if (!result.success) return;
+        if (entry.kind === 'file') {
+          const cloexec = hasFlagToken(args[2] ?? '', 'FD_CLOEXEC', 1);
+          proc.files.fds.set(fd, { ...entry, cloexec });
+        }
+      }
+      return;
+    }
+    case 'read':
+    case 'pread64':
+    case 'readv':
+    case 'preadv':
+    case 'preadv2':
+      handleRead(record, args, proc, state);
+      return;
+    case 'write':
+    case 'pwrite64':
+    case 'writev':
+    case 'pwritev':
+    case 'pwritev2':
+      handleWrite(record, args, proc, state);
+      return;
+    case 'mmap': {
+      if (!result.success) return;
+      const prot = args[2] ?? '';
+      const mapFlags = args[3] ?? '';
+      const fdToken = args[4];
+      if (!fdToken || fdToken === '-1') return;
+      const { entry } = lookupFdEntry(proc, fdToken);
+      if (!entry) throw new TraceParseError(`mmap of unknown fd ${fdToken}`);
+      if (entry.kind !== 'file') return;
+      if (prot.includes('PROT_WRITE') && mapFlags.includes('MAP_SHARED')) {
+        addOutput(state, entry.path);
+      }
+      return;
+    }
+    case 'stat':
+    case 'lstat': {
+      handleProbeSyscall(record, args, proc, state, {
+        pathArg: 0,
+        follow: name !== 'lstat',
+      });
+      return;
+    }
+    case 'statfs':
+    case 'statfs64': {
+      let rawPath;
+      try {
+        rawPath = resolvePath(proc, state, undefined, args[0], '');
+      } catch (error) {
+        if (!result.success && result.error === 'EFAULT') return;
+        throw error;
+      }
+      if (result.success) {
+        throw new TraceParseError(`unmodeled filesystem metadata syscall ${name}`);
+      }
+      if (result.error === 'ENOENT' || result.error === 'ENOTDIR') {
+        addObservation(state, rawPath, 'existence');
+      } else {
+        recordPathFailure(state, rawPath, result, true);
+      }
+      return;
+    }
+    case 'fstat': {
+      const { entry } = lookupFdEntry(proc, args[0]);
+      if (!entry) {
+        if (!result.success) return;
+        throw new TraceParseError(`fstat of unknown fd ${args[0]}`);
+      }
+      if (entry.kind !== 'file') return;
+      if (result.success) {
+        addObservation(state, entry.path, 'metadata', { follow: true });
+      }
+      return;
+    }
+    case 'newfstatat': {
+      handleProbeSyscall(record, args, proc, state, {
+        dirfdArg: 0,
+        pathArg: 1,
+        flagsArg: 3,
+        follow: true,
+      });
+      return;
+    }
+    case 'statx': {
+      handleProbeSyscall(record, args, proc, state, {
+        dirfdArg: 0,
+        pathArg: 1,
+        flagsArg: 2,
+        follow: true,
+      });
+      return;
+    }
+    case 'access':
+    case 'faccessat':
+    case 'faccessat2': {
+      if (name === 'access') {
+        handleProbeSyscall(record, args, proc, state, { pathArg: 0, follow: true });
+      } else {
+        handleProbeSyscall(record, args, proc, state, {
+          dirfdArg: 0,
+          pathArg: 1,
+          flagsArg: 3,
+          follow: true,
+        });
+      }
+      return;
+    }
+    case 'readlink':
+    case 'readlinkat': {
+      if (name === 'readlink') {
+        handleProbeSyscall(record, args, proc, state, {
+          pathArg: 0,
+          follow: false,
+        });
+      } else {
+        handleProbeSyscall(record, args, proc, state, {
+          dirfdArg: 0,
+          pathArg: 1,
+          follow: false,
+        });
+      }
+      return;
+    }
+    case 'execve':
+    case 'execveat': {
+      let rawPath;
+      try {
+        rawPath =
+          name === 'execve'
+            ? resolvePath(proc, state, undefined, args[0], '')
+            : resolvePath(proc, state, args[0], args[1], args[4] ?? '', {
+                emptyUsesFd: true,
+              });
+      } catch (error) {
+        if (!result.success && (result.error === 'ENOENT' || result.error === 'ENOTDIR')) {
+          return;
+        }
+        if (!result.success && (result.error === 'EBADF' || result.error === 'EFAULT')) return;
+        throw error;
+      }
+      if (result.success) {
+        addObservation(state, rawPath, 'content');
+        for (const [fd, entry] of [...proc.files.fds.entries()]) {
+          if (entry.kind === 'file' && entry.cloexec) proc.files.fds.delete(fd);
+        }
+      } else if (result.error === 'ENOENT' || result.error === 'ENOTDIR') {
+        addObservation(state, rawPath, 'existence');
+      } else if (result.error === 'EACCES') {
+        addObservation(state, rawPath, 'metadata', { follow: true });
+      }
+      return;
+    }
+    case 'chdir': {
+      let rawPath;
+      try {
+        rawPath = resolvePath(proc, state, undefined, args[0], '');
+      } catch (error) {
+        if (!result.success && result.error === 'EFAULT') return;
+        throw error;
+      }
+      if (result.success) {
+        proc.fs.cwd = rawPath;
+      } else {
+        recordPathFailure(state, rawPath, result, false);
+      }
+      return;
+    }
+    case 'fchdir': {
+      if (!result.success) return;
+      const { entry } = lookupFdEntry(proc, args[0]);
+      if (!entry) throw new TraceParseError(`fchdir of unknown fd ${args[0]}`);
+      if (entry.kind !== 'file') {
+        throw new TraceParseError(`fchdir to unresolved ${entry.kind} fd ${args[0]}`);
+      }
+      proc.fs.cwd = entry.path;
+      return;
+    }
+    case 'getcwd':
+      return;
+    case 'clone':
+    case 'clone3':
+    case 'fork':
+    case 'vfork':
+      handleClone(record, named, proc, state);
+      return;
+    case 'getdents':
+    case 'getdents64': {
+      const { entry } = lookupFdEntry(proc, args[0]);
+      if (!entry) throw new TraceParseError(`getdents on unknown fd ${args[0]}`);
+      if (entry.kind !== 'file') return;
+      if (result.success) {
+        addObservation(state, entry.path, 'directory');
+      }
+      return;
+    }
+    case 'unlink':
+    case 'rmdir':
+    case 'mkdir':
+    case 'mknod': {
+      let rawPath;
+      try {
+        rawPath = resolvePath(proc, state, undefined, args[0], '');
+      } catch (error) {
+        if (!result.success && (result.error === 'EFAULT' || result.error === 'EBADF')) return;
+        throw error;
+      }
+      handlePathMutation(record, rawPath, state, { parent: true });
+      return;
+    }
+    case 'truncate':
+    case 'truncate64':
+    case 'chmod':
+    case 'chown':
+    case 'lchown':
+    case 'utime':
+    case 'utimes': {
+      let rawPath;
+      try {
+        rawPath = resolvePath(proc, state, undefined, args[0], '');
+      } catch (error) {
+        if (!result.success && (result.error === 'EFAULT' || result.error === 'EBADF')) return;
+        throw error;
+      }
+      handlePathMutation(record, rawPath, state);
+      return;
+    }
+    case 'unlinkat':
+    case 'mkdirat':
+    case 'mknodat': {
+      let rawPath;
+      try {
+        rawPath = resolvePath(proc, state, args[0], args[1], '');
+      } catch (error) {
+        if (!result.success && (result.error === 'EFAULT' || result.error === 'EBADF')) return;
+        throw error;
+      }
+      handlePathMutation(record, rawPath, state, { parent: true });
+      return;
+    }
+    case 'rename': {
+      let oldPath;
+      let newPath;
+      try {
+        oldPath = resolvePath(proc, state, undefined, args[0], '');
+        newPath = resolvePath(proc, state, undefined, args[1], '');
+      } catch (error) {
+        if (!result.success && (result.error === 'EFAULT' || result.error === 'EBADF')) return;
+        throw error;
+      }
+      handleRename(record, oldPath, newPath, state);
+      return;
+    }
+    case 'renameat':
+    case 'renameat2': {
+      let oldPath;
+      let newPath;
+      try {
+        oldPath = resolvePath(proc, state, args[0], args[1], '');
+        newPath = resolvePath(proc, state, args[2], args[3], '');
+      } catch (error) {
+        if (!result.success && (result.error === 'EFAULT' || result.error === 'EBADF')) return;
+        throw error;
+      }
+      handleRename(record, oldPath, newPath, state);
+      return;
+    }
+    case 'link':
+    case 'linkat': {
+      let oldPath;
+      let newPath;
+      let flagsToken = '';
+      try {
+        if (name === 'link') {
+          oldPath = resolvePath(proc, state, undefined, args[0], '');
+          newPath = resolvePath(proc, state, undefined, args[1], '');
+        } else {
+          flagsToken = args[4] ?? '';
+          oldPath = resolvePath(proc, state, args[0], args[1], flagsToken, {
+            emptyUsesFd: true,
+          });
+          newPath = resolvePath(proc, state, args[2], args[3], '');
+        }
+      } catch (error) {
+        if (!result.success && (result.error === 'EFAULT' || result.error === 'EBADF')) return;
+        throw error;
+      }
+      if (result.success) {
+        addOutput(state, newPath, { parent: true });
+      } else {
+        recordPathFailure(state, newPath, result, true);
+      }
+      void oldPath;
+      return;
+    }
+    case 'symlink':
+    case 'symlinkat': {
+      let newPath;
+      try {
+        newPath =
+          name === 'symlink'
+            ? resolvePath(proc, state, undefined, args[1], '')
+            : resolvePath(proc, state, args[1], args[2], '');
+      } catch (error) {
+        if (!result.success && (result.error === 'EFAULT' || result.error === 'EBADF')) return;
+        throw error;
+      }
+      handlePathMutation(record, newPath, state, { parent: true });
+      return;
+    }
+    case 'fchmod':
+    case 'fchown':
+    case 'futimens':
+    case 'ftruncate':
+    case 'ftruncate64':
+    case 'fallocate':
+      handleFdMutation(record, args, proc, state);
+      return;
+    case 'fchmodat':
+    case 'fchmodat2':
+    case 'fchownat': {
+      let rawPath;
+      const flagsArg = name === 'fchownat' ? 4 : 3;
+      try {
+        rawPath = resolvePath(proc, state, args[0], args[1], args[flagsArg] ?? '', {
+          emptyUsesFd: true,
+        });
+      } catch (error) {
+        if (!result.success && (result.error === 'EFAULT' || result.error === 'EBADF')) return;
+        throw error;
+      }
+      handlePathMutation(record, rawPath, state);
+      return;
+    }
+    case 'utimensat':
+    case 'futimesat': {
+      let rawPath;
+      try {
+        if (args[1] === 'NULL') {
+          const { entry } = lookupFdEntry(proc, args[0]);
+          if (!entry || entry.kind !== 'file') {
+            throw new TraceParseError('unresolved fd path');
+          }
+          rawPath = entry.path;
+        } else {
+          rawPath = resolvePath(proc, state, args[0], args[1], args[3] ?? '', {
+            emptyUsesFd: true,
+          });
+        }
+      } catch (error) {
+        if (!result.success && (result.error === 'EFAULT' || result.error === 'EBADF')) return;
+        throw error;
+      }
+      handlePathMutation(record, rawPath, state);
+      return;
+    }
+    case 'copy_file_range': {
+      if (!result.success) return;
+      const inEntry = lookupFdEntry(proc, args[0]).entry;
+      const outEntry = lookupFdEntry(proc, args[2]).entry;
+      if (!inEntry) throw new TraceParseError(`copy_file_range unknown fd ${args[0]}`);
+      if (!outEntry) throw new TraceParseError(`copy_file_range unknown fd ${args[2]}`);
+      if (result.value !== null && result.value > 0) {
+        if (inEntry.kind === 'file') addObservation(state, inEntry.path, 'content');
+        if (outEntry.kind === 'file') addOutput(state, outEntry.path);
+      }
+      return;
+    }
+    case 'sendfile': {
+      if (!result.success) return;
+      const outEntry = lookupFdEntry(proc, args[0]).entry;
+      const inEntry = lookupFdEntry(proc, args[1]).entry;
+      if (!outEntry) throw new TraceParseError(`sendfile unknown fd ${args[0]}`);
+      if (!inEntry) throw new TraceParseError(`sendfile unknown fd ${args[1]}`);
+      if (result.value !== null && result.value > 0) {
+        if (inEntry.kind === 'file') addObservation(state, inEntry.path, 'content');
+        if (outEntry.kind === 'file') addOutput(state, outEntry.path);
+      }
+      return;
+    }
+    case 'splice': {
+      if (!result.success) return;
+      const inEntry = lookupFdEntry(proc, args[0]).entry;
+      const outEntry = lookupFdEntry(proc, args[2]).entry;
+      if (!inEntry) throw new TraceParseError(`splice unknown fd ${args[0]}`);
+      if (!outEntry) throw new TraceParseError(`splice unknown fd ${args[2]}`);
+      if (result.value !== null && result.value > 0) {
+        if (inEntry.kind === 'file') addObservation(state, inEntry.path, 'content');
+        if (outEntry.kind === 'file') addOutput(state, outEntry.path);
+      }
+      return;
+    }
+    case 'tee': {
+      const inEntry = lookupFdEntry(proc, args[0]).entry;
+      const outEntry = lookupFdEntry(proc, args[1]).entry;
+      if (!inEntry || !outEntry) throw new TraceParseError('tee on unknown fd');
+      if (inEntry.kind === 'file' || outEntry.kind === 'file') {
+        throw new TraceParseError('tee involving file fd');
+      }
+      return;
+    }
+    case 'ioctl': {
+      const { fd, entry } = lookupFdEntry(proc, args[0]);
+      if (!entry) {
+        if (!result.success) return;
+        throw new TraceParseError(`ioctl on unknown fd ${args[0]}`);
+      }
+      if (!result.success) return;
+      const request = args[1] ?? '';
+      const isCloexec = request.includes('FIOCLEX');
+      const isUnCloexec = request.includes('FIONCLEX');
+      const isBenignRequest =
+        isCloexec ||
+        isUnCloexec ||
+        request.includes('FIONBIO') ||
+        request.includes('FIONREAD');
+      if (entry.kind === 'file') {
+        if (isCloexec) {
+          proc.files.fds.set(fd, { ...entry, cloexec: true });
+          return;
+        }
+        if (isUnCloexec) {
+          proc.files.fds.set(fd, { ...entry, cloexec: false });
+          return;
+        }
+        if (isBenignRequest) return;
+        if (isExcludedPath(entry.path, state.excludedRoots)) return;
+        throw new TraceParseError(`unmodeled ioctl on file ${entry.path}`);
+      }
+      if (entry.kind !== 'file' && isBenignRequest) return;
+      return;
+    }
+    case 'pipe':
+    case 'pipe2': {
+      if (!result.success) return;
+      const match = /\[(\d+)\s*,\s*(\d+)\]/.exec(args[0] ?? '');
+      if (!match) throw new TraceParseError('cannot parse pipe fd pair');
+      const cloexec = name === 'pipe2' && hasFlagToken(args[1] ?? '', 'O_CLOEXEC', 0o2000000);
+      proc.files.fds.set(Number(match[1]), { kind: 'anonymous', cloexec });
+      proc.files.fds.set(Number(match[2]), { kind: 'anonymous', cloexec });
+      return;
+    }
+    case 'socket': {
+      if (!result.success) return;
+      if (result.value === null) throw new TraceParseError('socket result is not an fd');
+      proc.files.fds.set(result.value, { kind: 'anonymous', cloexec: false });
+      return;
+    }
+    case 'socketpair': {
+      if (!result.success) return;
+      const match = /\[(\d+)\s*,\s*(\d+)\]/.exec(args[3] ?? args[2] ?? '');
+      if (!match) throw new TraceParseError('cannot parse socketpair fd pair');
+      proc.files.fds.set(Number(match[1]), { kind: 'anonymous', cloexec: false });
+      proc.files.fds.set(Number(match[2]), { kind: 'anonymous', cloexec: false });
+      return;
+    }
+    case 'accept':
+    case 'accept4':
+    case 'eventfd':
+    case 'eventfd2':
+    case 'timerfd_create':
+    case 'signalfd':
+    case 'signalfd4':
+    case 'memfd_create':
+    case 'epoll_create':
+    case 'epoll_create1':
+    case 'inotify_init':
+    case 'inotify_init1': {
+      if (!result.success) return;
+      if (result.value === null) throw new TraceParseError(`${name} result is not an fd`);
+      proc.files.fds.set(result.value, { kind: 'anonymous', cloexec: false });
+      return;
+    }
+    default:
+      throw new TraceParseError(`unmodeled syscall ${name}`);
+  }
+}
+
+function normalizeTraceLine(line) {
+  const pidMatch = /^(?:\[pid\s+(\d+)\]|(\d+))\s+(.*)$/.exec(line);
+  if (pidMatch) {
+    return {
+      pid: Number(pidMatch[1] ?? pidMatch[2]),
+      rest: pidMatch[3],
+    };
+  }
+  return { pid: null, rest: line };
+}
+
+export function parseTraceText(text, options = {}) {
+  const state = {
+    initialCwd: options.initialCwd ?? process.cwd(),
+    excludedRoots: (options.excludedRoots ?? []).map((root) => path.resolve(root)),
+    processes: new Map(),
+    rootPid: null,
+    observations: new Map(),
+    outputs: new Set(),
+  };
+  try {
+    const lines = String(text ?? '').split(/\r?\n/);
+    const pending = new Map();
+    const records = [];
+    for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
+      const rawLine = lines[lineIndex];
+      if (rawLine === '') continue;
+      const { pid, rest } = normalizeTraceLine(rawLine);
+      if (pid === null) {
+        if (/^(?:---|\+\+\+|strace:)/.test(rest)) continue;
+        throw new TraceParseError(`malformed trace line: ${rawLine}`);
+      }
+      if (/^(?:---|\+\+\+|strace:)/.test(rest)) continue;
+      const unfinishedMatch = /^(.+?) <unfinished \.\.\.>$/.exec(rest);
+      if (unfinishedMatch) {
+        const prefix = unfinishedMatch[1];
+        const openIndex = prefix.indexOf('(');
+        if (openIndex <= 0) throw new TraceParseError(`malformed unfinished call: ${rawLine}`);
+        const name = prefix.slice(0, openIndex).trim();
+        if (pending.has(pid)) {
+          throw new TraceParseError(`nested unfinished syscall for pid ${pid}`);
+        }
+        pending.set(pid, {
+          name,
+          prefixArgs: prefix.slice(openIndex + 1),
+          startIndex: lineIndex,
+        });
+        continue;
+      }
+      const resumedMatch = /^<\.\.\. (\w+) resumed>(.*)$/.exec(rest);
+      if (resumedMatch) {
+        const [, name, suffix] = resumedMatch;
+        const open = pending.get(pid);
+        if (!open || open.name !== name) {
+          throw new TraceParseError(`resumed syscall without unfinished call: ${rawLine}`);
+        }
+        pending.delete(pid);
+        const textLine = `${name}(${open.prefixArgs}${suffix}`;
+        records.push({ pid, text: textLine, startIndex: open.startIndex });
+        continue;
+      }
+      records.push({ pid, text: rest, startIndex: lineIndex });
+    }
+    if (pending.size > 0) {
+      throw new TraceParseError('incomplete unfinished syscall in trace');
+    }
+    if (records.length === 0) {
+      throw new TraceParseError('empty trace');
+    }
+    records.sort((left, right) => left.startIndex - right.startIndex);
+    for (const record of records) {
+      processRecord(record, state);
+    }
+  } catch (error) {
+    const reason =
+      error instanceof TraceParseError
+        ? error.message
+        : `trace parse error: ${error?.message ?? String(error)}`;
+    return {
+      untraceable: true,
+      reason,
+      observations: [],
+      outputs: [],
+      syscallCount: 0,
+    };
+  }
+
+  const observations = [];
+  for (const [rawPath, entry] of state.observations) {
+    const hasSuccessfulObservation =
+      entry.content || entry.metadataFollow || entry.metadataNoFollow || entry.directory;
+    if (hasSuccessfulObservation) {
+      if (entry.content) observations.push({ path: rawPath, kind: 'content' });
+      if (entry.metadataFollow) {
+        observations.push({ path: rawPath, kind: 'metadata', follow: true });
+      }
+      if (entry.metadataNoFollow) {
+        observations.push({ path: rawPath, kind: 'metadata', follow: false });
+      }
+      if (entry.directory) observations.push({ path: rawPath, kind: 'directory' });
+    } else if (entry.existence) {
+      observations.push({ path: rawPath, kind: 'existence' });
+    }
+  }
+  return {
+    untraceable: false,
+    reason: null,
+    observations,
+    outputs: [...state.outputs],
+  };
+}
+
+export function probeTraceCapability(options = {}) {
+  if (process.platform !== 'linux') {
+    return { available: false, reason: 'Linux is required for strace tracing' };
+  }
+  const tmpRoot = options.tmpDir ?? os.tmpdir();
+  fs.mkdirSync(tmpRoot, { recursive: true });
+  const probeDir = fs.mkdtempSync(path.join(tmpRoot, 'anchor-probe-'));
+  const traceFile = path.join(probeDir, 'trace.log');
+  try {
+    const result = spawnSync(
+      'strace',
+      [
+        ...STRACE_COMMON_ARGS,
+        '-o',
+        traceFile,
+        '-e',
+        `trace=${TRACE_FILTER}`,
+        '/bin/true',
+      ],
+      {
+        encoding: 'utf8',
+        maxBuffer: 16 * 1024 * 1024,
+      },
+    );
+    if (result.error) {
+      return { available: false, reason: `strace unavailable: ${result.error.message}` };
+    }
+    if (result.signal) {
+      return { available: false, reason: `strace probe terminated by signal ${result.signal}` };
+    }
+    if (result.status !== 0) {
+      const detail = (result.stderr ?? '').trim().split(/\r?\n/)[0];
+      return {
+        available: false,
+        reason: `strace probe failed with exit ${result.status}${detail ? `: ${detail}` : ''}`,
+      };
+    }
+    let traceText;
+    try {
+      traceText = fs.readFileSync(traceFile, 'utf8');
+    } catch (error) {
+      return {
+        available: false,
+        reason: `strace produced no readable trace file: ${error.message}`,
+      };
+    }
+    const parsed = parseTraceText(traceText, { initialCwd: probeDir });
+    if (parsed.untraceable) {
+      return {
+        available: false,
+        reason: `strace probe trace unusable: ${parsed.reason}`,
+      };
+    }
+    if (!traceText.includes('execve')) {
+      return { available: false, reason: 'strace probe did not observe the child execve' };
+    }
+    return { available: true, reason: null };
+  } finally {
+    try {
+      fs.rmSync(probeDir, { recursive: true, force: true });
+    } catch {
+      // Best-effort cleanup of the probe directory.
+    }
+  }
+}
+
+export function executeTraced(command, options = {}) {
+  const tmpRoot = options.tmpDir ?? os.tmpdir();
+  fs.mkdirSync(tmpRoot, { recursive: true });
+  const traceDir = fs.mkdtempSync(path.join(tmpRoot, 'anchor-trace-'));
+  const traceFile = path.join(traceDir, 'trace.log');
+  const cwd = options.cwd ?? process.cwd();
+  const env = options.env ?? process.env;
+  let spawnResult;
+  let traceText = '';
+  let traceReadError = null;
+  const start = performance.now();
+  try {
+    spawnResult = spawnSync(
+      'strace',
+      [
+        ...STRACE_COMMON_ARGS,
+        '-o',
+        traceFile,
+        '-e',
+        `trace=${TRACE_FILTER}`,
+        '/bin/sh',
+        '-c',
+        command,
+      ],
+      {
+        cwd,
+        env,
+        encoding: 'utf8',
+        maxBuffer: 64 * 1024 * 1024,
+      },
+    );
+    const durationMs = performance.now() - start;
+    try {
+      traceText = fs.readFileSync(traceFile, 'utf8');
+    } catch (error) {
+      if (error?.code !== 'ENOENT') traceReadError = error;
+      else traceReadError = error;
+      traceText = '';
+    }
+    return {
+      stdout: spawnResult.stdout ?? '',
+      stderr: spawnResult.stderr ?? '',
+      status: spawnResult.status,
+      signal: spawnResult.signal,
+      error: spawnResult.error ?? null,
+      durationMs,
+      traceText,
+      traceReadError,
+    };
+  } catch (error) {
+    return {
+      stdout: '',
+      stderr: '',
+      status: null,
+      signal: null,
+      error,
+      durationMs: performance.now() - start,
+      traceText,
+      traceReadError,
+    };
+  } finally {
+    try {
+      fs.rmSync(traceDir, { recursive: true, force: true });
+    } catch {
+      // Best-effort cleanup of the trace directory.
+    }
+  }
+}

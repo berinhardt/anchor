@@ -53,6 +53,30 @@ function fingerprintFromStat(stat) {
   );
 }
 
+function pathFingerprint(absPath) {
+  let stat;
+  try {
+    stat = fs.statSync(absPath, { bigint: true });
+  } catch {
+    return null;
+  }
+  const follow = fingerprintFromStat(stat);
+  let lstat;
+  try {
+    lstat = fs.lstatSync(absPath, { bigint: true });
+  } catch {
+    return follow;
+  }
+  if (!lstat.isSymbolicLink()) return follow;
+  let target = '';
+  try {
+    target = fs.readlinkSync(absPath);
+  } catch {
+    // The lstat fingerprint still captures symlink metadata.
+  }
+  return `F:${follow}|L:${fingerprintFromStat(lstat)}|T:${target}`;
+}
+
 function typeFromStat(stat) {
   if (stat.isFile()) return 'file';
   if (stat.isDirectory()) return 'directory';
@@ -229,12 +253,19 @@ async function observePathImpl(
   obsCache,
   hashPool,
   metrics,
+  extraKinds = [],
 ) {
   let stat;
   try {
     stat = fs.statSync(absPath, { bigint: true });
   } catch (error) {
     if (isAbsentError(error)) {
+      const acceptsMissing =
+        requestedKinds === 'auto' ||
+        (Array.isArray(requestedKinds) && requestedKinds.includes('existence'));
+      if (!acceptsMissing) {
+        return { state: 'unreadable', error };
+      }
       metrics.probed += 1;
       return { state: 'observed', facets: { existence: 'NOTEXIST' } };
     }
@@ -247,22 +278,41 @@ async function observePathImpl(
     else if (stat.isDirectory()) neededKinds = ['directory'];
     else neededKinds = ['metadata'];
   } else {
-    neededKinds = requestedKinds;
+    neededKinds = [...requestedKinds];
+  }
+  for (const extra of extraKinds) {
+    if (!neededKinds.includes(extra)) neededKinds.push(extra);
+  }
+  neededKinds = [...new Set(neededKinds)].sort();
+
+  if (stat.isFile() && neededKinds.includes('content') && !neededKinds.includes('metadata')) {
+    try {
+      if (fs.lstatSync(absPath, { bigint: true }).isSymbolicLink()) {
+        neededKinds.push('metadata');
+      }
+    } catch {
+      // The content observation below will report an unreadable path.
+    }
   }
 
-  if (neededKinds.length === 1 && neededKinds[0] === 'existence') {
+  const includeExistence = neededKinds.includes('existence');
+  const facets = {};
+  if (includeExistence) {
     metrics.probed += 1;
-    return { state: 'observed', facets: { existence: 'EXISTS' } };
+    facets.existence = 'EXISTS';
+    if (neededKinds.length === 1) {
+      return { state: 'observed', facets };
+    }
   }
 
-  const baseFingerprint = fingerprintFromStat(stat);
+  const baseFingerprint = pathFingerprint(absPath);
   const existing = obsCache.entries.get(absPath);
   const cachedFacets =
     existing && existing.fingerprint === baseFingerprint ? existing.facets : null;
 
-  const facets = {};
   const missingKinds = [];
   for (const kind of neededKinds) {
+    if (kind === 'existence') continue;
     if (cachedFacets && Object.hasOwn(cachedFacets, kind)) {
       facets[kind] = cachedFacets[kind];
       metrics.reused += 1;
@@ -272,7 +322,6 @@ async function observePathImpl(
   }
 
   let resultStat = stat;
-  let usedMetadataStat = false;
   for (const kind of missingKinds) {
     if (kind === 'content') {
       if (!resultStat.isFile()) {
@@ -298,31 +347,34 @@ async function observePathImpl(
       const observed = observeMetadata(absPath, metrics);
       if (observed.state !== 'observed') return observed;
       facets.metadata = observed.facet;
-      resultStat = observed.stat;
-      usedMetadataStat = true;
     }
   }
 
   if (!facets.existence) {
-    const finalFingerprint = fingerprintFromStat(resultStat);
+    const finalFingerprint = pathFingerprint(absPath);
     const prior = obsCache.entries.get(absPath);
     let merged;
-    if (prior && prior.fingerprint === finalFingerprint) {
+    if (finalFingerprint && prior && prior.fingerprint === finalFingerprint) {
       merged = { ...prior.facets, ...facets };
-    } else if (!usedMetadataStat && cachedFacets) {
+    } else if (cachedFacets) {
       merged = { ...cachedFacets, ...facets };
     } else {
       merged = { ...facets };
     }
-    obsCache.entries.set(absPath, { fingerprint: finalFingerprint, facets: merged });
+    if (finalFingerprint) {
+      obsCache.entries.set(absPath, { fingerprint: finalFingerprint, facets: merged });
+    }
   }
 
   return { state: 'observed', facets };
 }
 
-export function observePath(absPath, kinds, obsCache, hashPool, metrics) {
+export function observePath(absPath, kinds, obsCache, hashPool, metrics, extraKinds = []) {
   const normalizedKinds = kinds === 'auto' ? 'auto' : [...new Set(kinds)].sort();
-  const kindKey = normalizedKinds === 'auto' ? 'auto' : normalizedKinds.join(',');
+  const normalizedExtra = [...new Set(extraKinds)].sort();
+  const kindKey =
+    (normalizedKinds === 'auto' ? 'auto' : normalizedKinds.join(',')) +
+    (normalizedExtra.length > 0 ? `+${normalizedExtra.join(',')}` : '');
   const flightKey = `${absPath}\0${kindKey}`;
   if (obsCache.inFlight.has(flightKey)) {
     return obsCache.inFlight.get(flightKey);
@@ -333,6 +385,7 @@ export function observePath(absPath, kinds, obsCache, hashPool, metrics) {
     obsCache,
     hashPool,
     metrics,
+    normalizedExtra,
   ).finally(() => {
     obsCache.inFlight.delete(flightKey);
   });
@@ -387,6 +440,161 @@ export async function observeDeclaredDependencies(
     complete: true,
     dependencies: results.map((result) => result.dependency),
   };
+}
+
+export async function observeEffectiveDependencies(options) {
+  const {
+    traceObservations,
+    traceOutputs,
+    declaredDependencies,
+    suppressedPaths,
+    repository,
+    obsCache,
+    hashPool,
+    metrics,
+  } = options;
+  const outputFollow = new Set();
+  const outputNoFollow = new Set();
+  for (const rawPath of traceOutputs) {
+    try {
+      outputFollow.add(repository.canonicalize(rawPath));
+      outputNoFollow.add(repository.canonicalizeNoFollow(rawPath));
+    } catch {
+      outputNoFollow.add(path.resolve(rawPath));
+    }
+  }
+  const suppressed = new Set();
+  for (const suppressedPath of suppressedPaths) {
+    try {
+      suppressed.add(repository.canonicalize(suppressedPath));
+    } catch {
+      suppressed.add(suppressedPath);
+    }
+  }
+
+  const entries = new Map();
+  const getEntry = (storage, absPath) => {
+    let entry = entries.get(storage);
+    if (!entry) {
+      entry = { storage, absPath, kinds: new Set(), auto: false };
+      entries.set(storage, entry);
+    }
+    return entry;
+  };
+  const addTraceKind = (absPath, kind) => {
+    const storage = repository.toStorageNoFollow(absPath);
+    const entry = getEntry(storage, absPath);
+    entry.kinds.add(kind);
+  };
+
+  for (const observation of traceObservations) {
+    const rawPath = observation.path;
+    let followAbs;
+    let noFollowAbs;
+    try {
+      followAbs = repository.canonicalize(rawPath);
+      noFollowAbs = repository.canonicalizeNoFollow(rawPath);
+    } catch (error) {
+      return {
+        complete: false,
+        failedPath: rawPath,
+        reason: 'unresolvable',
+        error,
+        dependencies: [],
+      };
+    }
+    const normalizedRaw = path.resolve(rawPath);
+    if (
+      outputFollow.has(followAbs) ||
+      outputNoFollow.has(noFollowAbs) ||
+      outputFollow.has(normalizedRaw) ||
+      outputNoFollow.has(normalizedRaw)
+    ) {
+      continue;
+    }
+    if (suppressed.has(followAbs)) continue;
+    if (observation.kind === 'content') {
+      addTraceKind(noFollowAbs, 'content');
+    } else if (observation.kind === 'directory') {
+      addTraceKind(noFollowAbs, 'directory');
+    } else if (observation.kind === 'existence') {
+      addTraceKind(noFollowAbs, 'existence');
+    } else if (observation.kind === 'metadata') {
+      if (observation.follow) {
+        addTraceKind(followAbs, 'metadata');
+        if (noFollowAbs !== followAbs) addTraceKind(noFollowAbs, 'metadata');
+      } else {
+        addTraceKind(noFollowAbs, 'metadata');
+      }
+    }
+  }
+
+  for (const dependency of declaredDependencies) {
+    const entry = getEntry(dependency.storage, dependency.absolute);
+    entry.auto = true;
+  }
+
+  const observations = await Promise.all(
+    [...entries.values()].map(async (entry) => {
+      const kinds = [...entry.kinds];
+      const hasNonExistence = kinds.some((kind) => kind !== 'existence');
+      let observed;
+      if (entry.auto) {
+        const extraKinds = kinds.filter((kind) => kind !== 'existence');
+        observed = await observePath(
+          entry.absPath,
+          'auto',
+          obsCache,
+          hashPool,
+          metrics,
+          extraKinds,
+        );
+      } else {
+        const requestedKinds = hasNonExistence
+          ? kinds.filter((kind) => kind !== 'existence')
+          : kinds;
+        observed = await observePath(
+          entry.absPath,
+          requestedKinds,
+          obsCache,
+          hashPool,
+          metrics,
+        );
+      }
+      if (observed.state !== 'observed') {
+        return {
+          ok: false,
+          storage: entry.storage,
+          state: observed.state,
+          error: observed.error,
+        };
+      }
+      return {
+        ok: true,
+        dependency: {
+          path: entry.storage,
+          facets: observed.facets,
+        },
+      };
+    }),
+  );
+
+  const failed = observations.find((result) => !result.ok);
+  if (failed) {
+    return {
+      complete: false,
+      failedPath: failed.storage,
+      reason: failed.state,
+      error: failed.error,
+      dependencies: [],
+    };
+  }
+  const dependencies = observations
+    .map((result) => result.dependency)
+    .sort((left, right) =>
+      left.path < right.path ? -1 : left.path > right.path ? 1 : 0,
+    );
+  return { complete: true, dependencies };
 }
 
 export async function validateRecordDependencies(

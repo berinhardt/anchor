@@ -271,9 +271,13 @@ test('replacement keys suppress their own hash and listed dependencies are final
   assert.equal(records.length, 1);
   const record = records[0].record;
   assert.equal(record.passed, undefined);
-  assert.deepEqual(
-    record.dependencies.map((dependency) => path.basename(dependency.path)),
-    ['dep.txt'],
+  const depDependency = record.dependencies.find(
+    (dependency) => path.basename(dependency.path) === 'dep.txt',
+  );
+  assert.ok(depDependency);
+  assert.equal(
+    record.dependencies.some((dependency) => path.basename(dependency.path) === 'suppressed.txt'),
+    false,
   );
 
   fs.writeFileSync(path.join(dir, 'suppressed.txt'), 'changed-suppressed');
@@ -300,7 +304,9 @@ test('declared dependencies apply even when the suppressed path was never observ
   const first = runAnchor(['--hash-time-ms', '0'], { cwd: dir, home });
   assert.equal(first.status, 0, first.stderr);
   const record = readOnlyRecords(home)[0].record;
-  assert.equal(path.basename(record.dependencies[0].path), 'dep.txt');
+  assert.ok(
+    record.dependencies.some((dependency) => path.basename(dependency.path) === 'dep.txt'),
+  );
 
   fs.writeFileSync(path.join(dir, 'dep.txt'), 'two');
   const second = runAnchor(['--hash-time-ms', '0'], { cwd: dir, home });
