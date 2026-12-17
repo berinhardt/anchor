@@ -14,6 +14,8 @@ successful run. The repository test gate is `./tests/run.sh`.
   trace capability before running tests; if `strace` is absent or ptrace is
   denied, every test runs untraced and uncached with a warning instead of
   failing.
+- For the CMake manifest helper: CMake >= 3.27 and Ninja. Set
+  `CMAKE_EXPORT_COMPILE_COMMANDS ON` before creating targets.
 
 ## CLI usage
 
@@ -197,6 +199,60 @@ anchor: summary run=1 failed=0 skipped=2 saved=246.000ms check=2.000ms hash=1.00
 
 `net-saved` is `saved - check`.
 
+## CMake manifest helper
+
+`cmake/AnchorManifest.cmake` integrates Anchor with existing `add_test`/CTest
+registrations. One bulk call after all tests are declared:
+
+```cmake
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)  # before creating targets
+
+include("${CMAKE_SOURCE_DIR}/cmake/AnchorManifest.cmake")
+
+# ... add_library / add_executable / add_test registrations ...
+
+anchor_add_manifest(NAME anchor_manifest)  # optional: OUTPUT <path>
+```
+
+- One bulk call defines an explicit post-build target that is not part of `all`
+  and does not build test targets. Invoke it after a completed test build, for
+  example `cmake --build build --target anchor_manifest`.
+- `OUTPUT` defaults to `${CMAKE_SOURCE_DIR}/tests.anchor`. The manifest and
+  generated fingerprint files are written atomically only after full
+  validation.
+- `CMAKE_EXPORT_COMPILE_COMMANDS ON` is required at configure time before
+  targets are created; the helper refuses to enable it retroactively and the
+  extractor fails clearly if `compile_commands.json` is missing.
+- The extractor reads CMake File API `codemodel-v2`, runs
+  `ctest --test-dir <build> [-C <config>] --show-only=json-v1`, and joins
+  target sources (including transitive linked/compile target dependencies) to
+  Ninja depfiles via `ninja -t deps`. Ninja and Ninja Multi-Config are
+  supported; unsupported generators fail clearly.
+- Every enabled test needs a resolved command argv and working directory.
+  Disabled tests are omitted. Each generated command preserves the exact CTest
+  argv shell-quoted (no argument path rewriting), prefixes
+  `cd <quoted-dir> &&` when its working directory differs from the manifest
+  directory, and encodes non-empty `ENVIRONMENT` as a shell-quoted
+  `env KEY=VALUE ...` prefix.
+- Matched target artifacts become replacement keys whose declared dependencies
+  are the target's flattened transitive source/header closure plus a generated
+  toolchain/build fingerprint file under `build/.anchor/fingerprints/`. The
+  fingerprint digest covers compiler/linker executable identity, content hash,
+  version output, resolved compile/link command flags, build type/configuration,
+  and generator. One target per test source gives per-file granularity;
+  monolithic targets get target-wide replacements. Tests whose executable or
+  matched tokens are outside the CMake graph get an empty replacement map.
+- Missing commands/depfiles, stale depfiles, ambiguous target matches,
+  in-build-tree tokens matching no artifact, duplicate generated commands, and
+  CTest properties Anchor cannot represent fail generation loudly. Rejected
+  properties are `WILL_FAIL`, `SKIP_RETURN_CODE`, `TIMEOUT`,
+  `PASS_REGULAR_EXPRESSION`, `FAIL_REGULAR_EXPRESSION`,
+  `SKIP_REGULAR_EXPRESSION`, `ENVIRONMENT_MODIFICATION`, `FIXTURES_SETUP`,
+  `FIXTURES_REQUIRED`, `FIXTURES_CLEANUP`, `RESOURCE_LOCK`, `REQUIRED_FILES`,
+  and `DEPENDS`. Labels, cost, processors, and other metadata are ignored.
+- Unix Makefiles `.o.d` extraction is not implemented in this slice and is
+  rejected as an unsupported generator.
+
 ## Development and tests
 
 ```sh
@@ -216,6 +272,6 @@ The gate script accepts explicit Node test files, for example:
 ## Current slice scope
 
 This slice delivers the declared-dependency runner, repository context, shared
-cache, selection/reporting, runtime `strace`-based tracing, and gate baseline.
-The CMake `anchor_add_manifest` manifest extractor is delivered in a subsequent
-slice.
+cache, selection/reporting, runtime `strace`-based tracing, the CMake
+`anchor_add_manifest` Ninja manifest helper and extractor, and the fake doctest
+end-to-end flow. Unix Makefiles `.o.d` extraction remains a follow-up slice.
