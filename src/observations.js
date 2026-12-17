@@ -47,7 +47,10 @@ function isAbsentError(error) {
 }
 
 function fingerprintFromStat(stat) {
-  return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+  return (
+    `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}:` +
+    `${Number(stat.mode & 0o7777n)}:${stat.uid}:${stat.gid}`
+  );
 }
 
 function typeFromStat(stat) {
@@ -170,39 +173,54 @@ function observeDirectory(absPath, initialStat, metrics) {
 }
 
 function observeMetadata(absPath, metrics) {
-  let stat;
-  try {
-    stat = fs.lstatSync(absPath, { bigint: true });
-  } catch (error) {
-    if (isAbsentError(error)) return { state: 'unstable', error };
-    return { state: 'unreadable', error };
-  }
-
-  let linkTarget = null;
-  if (stat.isSymbolicLink()) {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    let beforeStat;
     try {
-      linkTarget = fs.readlinkSync(absPath);
+      beforeStat = fs.lstatSync(absPath, { bigint: true });
     } catch (error) {
       if (isAbsentError(error)) return { state: 'unstable', error };
       return { state: 'unreadable', error };
     }
-  }
+    const beforeFingerprint = fingerprintFromStat(beforeStat);
 
-  metrics.probed += 1;
-  return {
-    state: 'observed',
-    facet: {
-      type: typeFromStat(stat),
-      mode: Number(stat.mode & 0o7777n),
-      uid: Number(stat.uid),
-      gid: Number(stat.gid),
-      size: stat.size.toString(),
-      mtimeNs: stat.mtimeNs.toString(),
-      ctimeNs: stat.ctimeNs.toString(),
-      linkTarget,
-    },
-    stat,
-  };
+    let linkTarget = null;
+    if (beforeStat.isSymbolicLink()) {
+      try {
+        linkTarget = fs.readlinkSync(absPath);
+      } catch (error) {
+        if (isAbsentError(error)) return { state: 'unstable', error };
+        return { state: 'unreadable', error };
+      }
+    }
+
+    let afterStat;
+    try {
+      afterStat = fs.lstatSync(absPath, { bigint: true });
+    } catch (error) {
+      if (isAbsentError(error)) return { state: 'unstable', error };
+      return { state: 'unreadable', error };
+    }
+    if (fingerprintFromStat(afterStat) !== beforeFingerprint) {
+      continue;
+    }
+
+    metrics.probed += 1;
+    return {
+      state: 'observed',
+      facet: {
+        type: typeFromStat(afterStat),
+        mode: Number(afterStat.mode & 0o7777n),
+        uid: Number(afterStat.uid),
+        gid: Number(afterStat.gid),
+        size: afterStat.size.toString(),
+        mtimeNs: afterStat.mtimeNs.toString(),
+        ctimeNs: afterStat.ctimeNs.toString(),
+        linkTarget,
+      },
+      stat: afterStat,
+    };
+  }
+  return { state: 'unstable' };
 }
 
 async function observePathImpl(

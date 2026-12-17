@@ -28,13 +28,17 @@ export class HashPool {
     this.closed = false;
     this.microtaskScheduled = false;
     this.inlineActive = 0;
+    this.inlineTask = null;
+    this.inFlight = new Map();
   }
 
   hashFile(filePath) {
     if (this.closed) {
       return Promise.reject(new Error('hash pool is closed'));
     }
-    return new Promise((resolve, reject) => {
+    const existing = this.inFlight.get(filePath);
+    if (existing) return existing;
+    const promise = new Promise((resolve, reject) => {
       this.queue.push({ path: filePath, resolve, reject, id: this.nextId++ });
       if (!this.started) {
         if (!this.microtaskScheduled) {
@@ -56,6 +60,14 @@ export class HashPool {
         this.pump();
       }
     });
+    this.inFlight.set(filePath, promise);
+    const clear = () => {
+      if (this.inFlight.get(filePath) === promise) {
+        this.inFlight.delete(filePath);
+      }
+    };
+    promise.then(clear, clear);
+    return promise;
   }
 
   async hashInlineFile(filePath) {
@@ -73,6 +85,7 @@ export class HashPool {
     const item = this.queue.shift();
     if (!item) return;
     this.inlineActive += 1;
+    this.inlineTask = item;
     this.hashInlineFile(item.path)
       .then(
         (sha256) => item.resolve(sha256),
@@ -80,6 +93,7 @@ export class HashPool {
       )
       .finally(() => {
         this.inlineActive -= 1;
+        if (this.inlineTask === item) this.inlineTask = null;
         this.pump();
       });
   }
@@ -141,6 +155,10 @@ export class HashPool {
     const queued = this.queue.splice(0);
     for (const task of queued) {
       task.reject(new Error('hash pool closed'));
+    }
+    if (this.inlineTask) {
+      this.inlineTask.reject(new Error('hash pool closed'));
+      this.inlineTask = null;
     }
     const terminations = [];
     for (const slot of this.workers) {
