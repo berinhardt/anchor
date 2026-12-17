@@ -14,7 +14,8 @@ successful run. The repository test gate is `./tests/run.sh`.
   trace capability before running tests; if `strace` is absent or ptrace is
   denied, every test runs untraced and uncached with a warning instead of
   failing.
-- For the CMake manifest helper: CMake >= 3.27 and Ninja. Set
+- For the CMake manifest helper: CMake >= 3.27 with either the Ninja/Ninja
+  Multi-Config or Unix Makefiles generator (`ninja` or `make`). Set
   `CMAKE_EXPORT_COMPILE_COMMANDS ON` before creating targets.
 
 ## CLI usage
@@ -226,8 +227,12 @@ anchor_add_manifest(NAME anchor_manifest)  # optional: OUTPUT <path>
 - The extractor reads CMake File API `codemodel-v2`, runs
   `ctest --test-dir <build> [-C <config>] --show-only=json-v1`, and joins
   target sources (including transitive linked/compile target dependencies) to
-  Ninja depfiles via `ninja -t deps`. Ninja and Ninja Multi-Config are
-  supported; unsupported generators fail clearly.
+  compiler depfiles: Ninja uses `ninja -t deps` with validated `VALID` entries,
+  and Unix Makefiles uses fresh compiler-produced `.o.d` depfiles tied to
+  `compile_commands.json` outputs rather than lagging consolidated dependency
+  files. Ninja, Ninja Multi-Config, and Unix Makefiles are supported; missing,
+  stale, malformed, or unassociated depfiles and unsupported generators fail
+  clearly.
 - Every enabled test needs a resolved command argv and working directory.
   Disabled tests are omitted. Each generated command preserves the exact CTest
   argv shell-quoted (no argument path rewriting), prefixes
@@ -250,8 +255,8 @@ anchor_add_manifest(NAME anchor_manifest)  # optional: OUTPUT <path>
   `SKIP_REGULAR_EXPRESSION`, `ENVIRONMENT_MODIFICATION`, `FIXTURES_SETUP`,
   `FIXTURES_REQUIRED`, `FIXTURES_CLEANUP`, `RESOURCE_LOCK`, `REQUIRED_FILES`,
   and `DEPENDS`. Labels, cost, processors, and other metadata are ignored.
-- Unix Makefiles `.o.d` extraction is not implemented in this slice and is
-  rejected as an unsupported generator.
+- Both Ninja and Unix Makefiles doctest fixture builds generate manifests and
+  demonstrate Anchor selection.
 
 ## Development and tests
 
@@ -273,5 +278,5 @@ The gate script accepts explicit Node test files, for example:
 
 This slice delivers the declared-dependency runner, repository context, shared
 cache, selection/reporting, runtime `strace`-based tracing, the CMake
-`anchor_add_manifest` Ninja manifest helper and extractor, and the fake doctest
-end-to-end flow. Unix Makefiles `.o.d` extraction remains a follow-up slice.
+`anchor_add_manifest` manifest helper and extractor for Ninja and Unix
+Makefiles, and the fake doctest end-to-end flow under both generators.

@@ -405,7 +405,7 @@ test('extractor rejects unsupported CMake generators clearly', () => {
   fs.mkdirSync(buildDir, { recursive: true });
   fs.writeFileSync(
     path.join(buildDir, 'CMakeCache.txt'),
-    'CMAKE_GENERATOR:INTERNAL=Unix Makefiles\n',
+    'CMAKE_GENERATOR:INTERNAL=Xcode\n',
   );
   const manifestPath = path.join(sourceDir, 'tests.anchor');
   const result = runCommand(process.execPath, [
@@ -418,8 +418,8 @@ test('extractor rejects unsupported CMake generators clearly', () => {
     manifestPath,
   ]);
   assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /unsupported CMake generator "Unix Makefiles"/i);
-  assert.match(result.stderr, /supports Ninja/i);
+  assert.match(result.stderr, /unsupported CMake generator "Xcode"/i);
+  assert.match(result.stderr, /supports Ninja, Ninja Multi-Config, and Unix Makefiles/i);
   assert.equal(fs.existsSync(manifestPath), false);
 });
 
