@@ -10,6 +10,10 @@ successful run. The repository test gate is `./tests/run.sh`.
 
 - Linux
 - Node.js >= 22 (ESM package, no runtime dependencies)
+- `strace` with ptrace permission for runtime dependency tracing. Anchor probes
+  trace capability before running tests; if `strace` is absent or ptrace is
+  denied, every test runs untraced and uncached with a warning instead of
+  failing.
 
 ## CLI usage
 
@@ -113,7 +117,20 @@ changing test results.
 
 ## Dependency observations and selection
 
-Declared dependency inputs are observed with the facets that fit the path:
+Each selected test command runs under `strace -f` with a temporary separate
+trace file that is removed afterward. The trace parser models process cwd and
+fd tables (including `CLONE_FS`/`CLONE_FILES` sharing), resolves relative and
+dirfd paths, and records reads/execs, metadata/existence probes, readlink
+targets, and directory listings. Test-written outputs, pseudo-filesystems
+(`/proc`, `/sys`, `/dev`), anonymous descriptors, deleted files, and Anchor's
+cache directory are excluded. Unknown file-access syscalls, unrecognized
+mutations, `io_uring`, and handle-based access make a trace untraceable: Anchor
+warns, keeps the test result when its status is known (or exits `2` with an
+error when status is unknown), invalidates any prior record, writes no record,
+and never retries an already-started test. Traced observations are merged with
+the manifest's declared replacement dependencies.
+
+Dependency inputs are observed with the facets that fit the path:
 
 - regular file / content: SHA-256 of content (streamed in workers for larger
   sets);
@@ -146,10 +163,11 @@ For each command, serially:
    parallel and memoized). Any mismatch, missing expected path, unexpected
    existence for `NOTEXIST`, metadata/listing change, unreadable/unstable path,
    or hash mismatch runs the test; otherwise skip with reason `unchanged`.
-4. On every run, execute the command, measure its wall-clock duration, observe
-   the declared final inputs after a passing run, and atomically write the
-   record only when observations are complete and stable. Failed or unstable
-   runs invalidate prior records and persist none.
+4. On every run, execute the command under the tracer, measure its wall-clock
+   duration, merge traced runtime observations with declared final inputs after
+   a passing run, and atomically write the record only when observations are
+   complete and stable. Failed, untraceable, or unstable runs invalidate prior
+   records and persist none.
 
 ## Reporting
 
@@ -198,6 +216,6 @@ The gate script accepts explicit Node test files, for example:
 ## Current slice scope
 
 This slice delivers the declared-dependency runner, repository context, shared
-cache, selection/reporting, and gate baseline. Runtime `strace`-based tracing
-and the CMake `anchor_add_manifest` manifest extractor are delivered in
-subsequent slices.
+cache, selection/reporting, runtime `strace`-based tracing, and gate baseline.
+The CMake `anchor_add_manifest` manifest extractor is delivered in a subsequent
+slice.

@@ -33,6 +33,10 @@ function countField(run, name) {
   return value;
 }
 
+function contentDependencyCount(record) {
+  return record.dependencies.filter((dependency) => dependency.facets?.content).length;
+}
+
 async function runManifestWithPool(dir, home, hashPool, command = 'true') {
   const manifestPath = path.join(dir, 'tests.anchor');
   const repository = createRepositoryContext(manifestPath, { cwd: dir, home });
@@ -78,16 +82,27 @@ test('per-test reports separate saved/check/hash timings and counts with matchin
   assert.ok(msField(firstRuns[0], 'duration') >= 0);
   assert.ok(msField(firstRuns[0], 'hash') > 0);
   assert.ok(msField(firstRuns[0], 'check') >= msField(firstRuns[0], 'hash'));
-  assert.equal(countField(firstRuns[0], 'hashed'), 1);
-  assert.equal(countField(firstRuns[0], 'reused'), 0);
-  assert.equal(countField(firstRuns[0], 'probed'), 1);
   assert.equal(firstRuns[1].action, 'RUN');
   assert.equal(firstRuns[1].status, 'PASS');
   assert.ok(msField(firstRuns[1], 'duration') >= 0);
   assert.ok(msField(firstRuns[1], 'check') >= msField(firstRuns[1], 'hash'));
+
+  const records = new Map(
+    readOnlyRecords(home).map((entry) => [entry.record.commandIdentity, entry.record]),
+  );
+  assert.equal(records.size, 2);
+  assert.equal(
+    countField(firstRuns[0], 'hashed'),
+    contentDependencyCount(records.get('printf x >> runs.txt')),
+  );
+  assert.equal(countField(firstRuns[0], 'reused'), 0);
+  assert.ok(countField(firstRuns[0], 'probed') >= 1);
   assert.equal(countField(firstRuns[1], 'hashed'), 0);
-  assert.equal(countField(firstRuns[1], 'reused'), 1);
-  assert.equal(countField(firstRuns[1], 'probed'), 1);
+  assert.ok(
+    countField(firstRuns[1], 'reused') >=
+      contentDependencyCount(records.get('printf y >> runs2.txt')),
+  );
+  assert.ok(countField(firstRuns[1], 'probed') >= 1);
 
   const firstSummary = parseSummary(first.stdout);
   assert.equal(firstSummary.run, 2);
@@ -103,11 +118,6 @@ test('per-test reports separate saved/check/hash timings and counts with matchin
         (msField(firstRuns[0], 'check') + msField(firstRuns[1], 'check')),
     ) < 0.002,
   );
-
-  const records = new Map(
-    readOnlyRecords(home).map((entry) => [entry.record.commandIdentity, entry.record]),
-  );
-  assert.equal(records.size, 2);
 
   const second = runAnchor(['--hash-time-ms', '0'], { cwd: dir, home });
   assert.equal(second.status, 0, second.stderr);
@@ -128,12 +138,18 @@ test('per-test reports separate saved/check/hash timings and counts with matchin
   }
   assert.ok(msField(secondRuns[0], 'hash') > 0);
   assert.equal(msField(secondRuns[1], 'hash'), 0);
-  assert.equal(countField(secondRuns[0], 'hashed'), 1);
+  assert.equal(
+    countField(secondRuns[0], 'hashed'),
+    contentDependencyCount(records.get('printf x >> runs.txt')),
+  );
   assert.equal(countField(secondRuns[0], 'reused'), 0);
-  assert.equal(countField(secondRuns[0], 'probed'), 1);
+  assert.ok(countField(secondRuns[0], 'probed') >= 1);
   assert.equal(countField(secondRuns[1], 'hashed'), 0);
-  assert.equal(countField(secondRuns[1], 'reused'), 1);
-  assert.equal(countField(secondRuns[1], 'probed'), 1);
+  assert.ok(
+    countField(secondRuns[1], 'reused') >=
+      contentDependencyCount(records.get('printf y >> runs2.txt')),
+  );
+  assert.ok(countField(secondRuns[1], 'probed') >= 1);
 
   const secondSummary = parseSummary(second.stdout);
   assert.equal(secondSummary.run, 0);
@@ -200,13 +216,15 @@ test('parallel hashing reports wall-clock hash time inside dependency-check time
 
   const { result, stdout, stderr } = await runManifestWithPool(dir, home, hashPool);
   assert.equal(result.exitCode, 0, stderr);
-  assert.equal(calls, files.length);
+  const record = readOnlyRecords(home)[0].record;
+  assert.ok(calls >= files.length);
+  assert.equal(calls, contentDependencyCount(record));
   assert.ok(maxActive >= 2, `expected parallel hashing, maxActive=${maxActive}`);
 
   const runs = parseRunLine(stdout);
   assert.equal(runs.length, 1);
   assert.equal(runs[0].status, 'PASS');
-  assert.equal(countField(runs[0], 'hashed'), files.length);
+  assert.equal(countField(runs[0], 'hashed'), calls);
   const hashMs = msField(runs[0], 'hash');
   const checkMs = msField(runs[0], 'check');
   assert.ok(hashMs >= delayMs * 0.5);
@@ -269,11 +287,15 @@ test('unstable observations invalidate prior records while the test still execut
 
   const hashPool = {
     calls: 0,
+    depCalls: 0,
     async hashFile(absPath) {
       this.calls += 1;
       const content = fs.readFileSync(absPath);
       const digest = sha256Hex(content);
-      fs.writeFileSync(absPath, `${content}-${this.calls}`);
+      if (path.resolve(absPath) === path.resolve(dep)) {
+        this.depCalls += 1;
+        fs.writeFileSync(absPath, `${content}-${this.depCalls}`);
+      }
       return digest;
     },
   };
@@ -283,7 +305,8 @@ test('unstable observations invalidate prior records while the test still execut
     hashPool,
   );
   assert.equal(result.exitCode, 0, stderr);
-  assert.equal(hashPool.calls, 4);
+  assert.equal(hashPool.depCalls, 4);
+  assert.ok(hashPool.calls >= hashPool.depCalls);
   const runs = parseRunLine(stdout);
   assert.equal(runs.length, 1);
   assert.equal(runs[0].action, 'RUN');
