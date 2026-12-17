@@ -224,6 +224,19 @@ test('trace parser handles quoted and spaced paths', (t) => {
   assert.equal(parseRunLine(third.stdout)[0].action, 'RUN');
 });
 
+test('failed exec with an unresolvable path is ignored instead of making the trace untraceable', () => {
+  const traceText = [
+    '101 execve("", 0x0, 0x0) = -1 ENOENT (No such file or directory)',
+    '101 execve(NULL, 0x0, 0x0) = -1 EFAULT (Bad address)',
+    '101 execveat(-1, "", 0x0, 0x0, 0x1000) = -1 EBADF (Bad file descriptor)',
+    '101 execveat(AT_FDCWD, "", 0x0, 0x0, 0) = -1 ENOTDIR (Not a directory)',
+  ].join('\n');
+  const parsed = parseTraceText(traceText, { initialCwd: '/tmp' });
+  assert.equal(parsed.untraceable, false, parsed.reason);
+  assert.equal(parsed.reason, null);
+  assert.deepEqual(parsed.observations, []);
+});
+
 test('trace parser and effective dependencies preserve existence alongside content and metadata', async () => {
   const dir = makeTempDir();
   const file = path.join(dir, 'both.txt');
@@ -514,6 +527,71 @@ test('creating a symlink excludes the link path but preserves the read target as
   assert.deepEqual(parseRunLine(third.stdout).map((run) => run.action), ['RUN', 'RUN']);
 });
 
+test('reading and writing through a preexisting symlink excludes the followed target as an output', (t) => {
+  if (skipWithoutTrace(t)) return;
+  const dir = makeTempDir();
+  const home = makeTempDir();
+  const target = path.join(dir, 'target.txt');
+  const link = path.join(dir, 'link.txt');
+  fs.writeFileSync(target, 'target-one');
+  fs.writeFileSync(path.join(dir, 'dep.txt'), 'dep-one');
+  fs.symlinkSync('target.txt', link);
+  writeManifest(dir, {
+    'cat link.txt dep.txt >/dev/null && printf modified > link.txt': {},
+  });
+  const first = runAnchor(['--hash-time-ms', '0'], { cwd: dir, home });
+  assert.equal(first.status, 0, first.stderr);
+  assert.equal(parseRunLine(first.stdout)[0].action, 'RUN');
+  assert.equal(parseRunLine(first.stdout)[0].status, 'PASS');
+  assert.equal(fs.readFileSync(target, 'utf8'), 'modified');
+  const record = readOnlyRecords(home)[0].record;
+  assert.ok(findDependency(record, 'dep.txt'));
+  assert.equal(findDependency(record, 'target.txt'), undefined);
+  assert.equal(findDependency(record, 'link.txt'), undefined);
+
+  const second = runAnchor(['--hash-time-ms', '0'], { cwd: dir, home });
+  assert.equal(second.status, 0, second.stderr);
+  assert.equal(parseRunLine(second.stdout)[0].action, 'SKIP');
+
+  fs.writeFileSync(target, 'external-change');
+  const third = runAnchor(['--hash-time-ms', '0'], { cwd: dir, home });
+  assert.equal(third.status, 0, third.stderr);
+  assert.equal(parseRunLine(third.stdout)[0].action, 'SKIP');
+
+  fs.writeFileSync(path.join(dir, 'dep.txt'), 'dep-two');
+  const fourth = runAnchor(['--hash-time-ms', '0'], { cwd: dir, home });
+  assert.equal(fourth.status, 0, fourth.stderr);
+  assert.equal(parseRunLine(fourth.stdout)[0].action, 'RUN');
+  assert.equal(fs.readFileSync(target, 'utf8'), 'modified');
+});
+
+test('renaming or unlinking a symlink does not exclude its separately-read target', (t) => {
+  if (skipWithoutTrace(t)) return;
+  const dir = makeTempDir();
+  const home = makeTempDir();
+  const target = path.join(dir, 'target.txt');
+  fs.writeFileSync(target, 'target-one');
+  fs.symlinkSync('target.txt', path.join(dir, 'link1.txt'));
+  fs.symlinkSync('target.txt', path.join(dir, 'link2.txt'));
+  writeManifest(dir, {
+    'cat target.txt >/dev/null && mv link1.txt moved.txt': {},
+    'cat target.txt >/dev/null && rm link2.txt': {},
+  });
+  const first = runAnchor(['--hash-time-ms', '0'], { cwd: dir, home });
+  assert.equal(first.status, 0, first.stderr);
+  assert.deepEqual(parseRunLine(first.stdout).map((run) => run.action), ['RUN', 'RUN']);
+  const records = readOnlyRecords(home);
+  assert.equal(records.length, 2);
+  for (const { record } of records) {
+    const targetDep = findDependency(record, 'target.txt');
+    assert.ok(targetDep, `expected target.txt dependency for ${record.commandIdentity}`);
+    assert.equal(targetDep.facets.content.sha256, cryptoHash('target-one'));
+    for (const outputName of ['link1.txt', 'link2.txt', 'moved.txt']) {
+      assert.equal(findDependency(record, outputName), undefined);
+    }
+  }
+});
+
 test('O_CREAT with O_RDONLY or O_RDWR marks created paths as outputs rather than inputs', (t) => {
   if (skipWithoutTrace(t)) return;
   const dir = makeTempDir();
@@ -606,6 +684,73 @@ test('replacement suppression composes with traced observations and declared fin
   const fifth = runAnchor(['--hash-time-ms', '0'], { cwd: dir, home });
   assert.equal(fifth.status, 0, fifth.stderr);
   assert.equal(parseRunLine(fifth.stdout)[0].action, 'RUN');
+});
+
+test('suppressed replacement key read through a created output symlink is not recorded', (t) => {
+  if (skipWithoutTrace(t)) return;
+  const dir = makeTempDir();
+  const home = makeTempDir();
+  fs.writeFileSync(path.join(dir, 'dep.txt'), 'dep-one');
+  fs.writeFileSync(path.join(dir, 'suppressed.txt'), 'supp-one');
+  writeManifest(dir, {
+    'ln -sf suppressed.txt link.txt && cat link.txt dep.txt >/dev/null': {
+      'suppressed.txt': [],
+    },
+  });
+  const first = runAnchor(['--hash-time-ms', '0'], { cwd: dir, home });
+  assert.equal(first.status, 0, first.stderr);
+  assert.equal(parseRunLine(first.stdout)[0].status, 'PASS');
+  const record = readOnlyRecords(home)[0].record;
+  assert.ok(findDependency(record, 'dep.txt'));
+  assert.equal(findDependency(record, 'suppressed.txt'), undefined);
+  assert.equal(findDependency(record, 'link.txt'), undefined);
+
+  const second = runAnchor(['--hash-time-ms', '0'], { cwd: dir, home });
+  assert.equal(second.status, 0, second.stderr);
+  assert.equal(parseRunLine(second.stdout)[0].action, 'SKIP');
+});
+
+test('suppression blocks followed output-symlink targets before hashing', async () => {
+  const dir = makeTempDir();
+  const link = path.join(dir, 'link.txt');
+  const suppressed = path.join(dir, 'suppressed.txt');
+  fs.writeFileSync(suppressed, 'supp-one');
+  fs.symlinkSync('suppressed.txt', link);
+  const repository = createRepositoryContext(path.join(dir, 'tests.anchor'));
+  const parsed = parseTraceText(
+    [
+      '101 symlinkat("suppressed.txt", AT_FDCWD, "link.txt") = 0',
+      '101 openat(AT_FDCWD, "link.txt", O_RDONLY) = 3',
+      '101 read(3, "supp-one", 8) = 8',
+      '101 close(3) = 0',
+    ].join('\n'),
+    { initialCwd: dir },
+  );
+  assert.equal(parsed.untraceable, false, parsed.reason);
+  assert.deepEqual(parsed.followOutputs, []);
+  const hashPool = new HashPool({ size: 1 });
+  try {
+    const metrics = new ObservationMetrics();
+    const observation = new ObservationContext(
+      new ObservationCache(),
+      hashPool,
+      metrics,
+    );
+    const observed = await observeEffectiveDependencies({
+      traceObservations: parsed.observations,
+      traceOutputs: parsed.outputs,
+      traceFollowOutputs: parsed.followOutputs,
+      declaredDependencies: [],
+      suppressedPaths: [suppressed],
+      repository,
+      observation,
+    });
+    assert.equal(observed.complete, true);
+    assert.deepEqual(observed.dependencies, []);
+    assert.equal(metrics.hashed, 0);
+  } finally {
+    await hashPool.close();
+  }
 });
 
 function findRealStrace() {

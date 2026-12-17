@@ -643,10 +643,23 @@ test('end-to-end fake doctest flow drives the real Anchor CLI through selection 
 });
 
 test('CMake fingerprints are canonicalized to repository storage form and share records across linked worktrees', { skip: !toolsAvailable || !probeTraceCapability().available }, () => {
-  const base = makeTempDir('anchor-cmake-worktrees-');
-  const repo = path.join(base, 'repo');
-  fs.mkdirSync(repo);
+  const base = fs.realpathSync(makeTempDir('anchor-cmake-worktrees-'));
+  const repo = path.join(base, 'a', 'repo');
+  fs.mkdirSync(repo, { recursive: true });
   initGitRepo(repo);
+  fs.writeFileSync(
+    path.join(repo, 'ccache'),
+    [
+      '#!/bin/sh',
+      'if [ "$1" = "--version" ]; then',
+      '  echo "anchor fake ccache 1.0"',
+      '  exit 0',
+      'fi',
+      'exec "$@"',
+      '',
+    ].join('\n'),
+  );
+  fs.chmodSync(path.join(repo, 'ccache'), 0o755);
   fs.writeFileSync(path.join(repo, '.gitignore'), '.cache/\nbuild/\n');
   fs.writeFileSync(path.join(repo, 'main.cpp'), 'int main() { return 0; }\n');
   fs.writeFileSync(
@@ -655,6 +668,7 @@ test('CMake fingerprints are canonicalized to repository storage form and share 
 project(anchor_worktree CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+set(CMAKE_CXX_COMPILER_LAUNCHER "\${CMAKE_SOURCE_DIR}/ccache" CACHE FILEPATH "")
 include(CTest)
 enable_testing()
 add_executable(t main.cpp)
@@ -663,10 +677,25 @@ include("\${ANCHOR_CMAKE_DIR}/AnchorManifest.cmake")
 anchor_add_manifest(NAME anchor_manifest)
 `,
   );
-  runGit(['add', '.gitignore', 'main.cpp', 'CMakeLists.txt'], repo);
+  runGit(['add', '.gitignore', 'ccache', 'main.cpp', 'CMakeLists.txt'], repo);
   runGit(['commit', '-q', '-m', 'worktree fixture'], repo);
-  const worktree2 = path.join(base, 'wt2');
+  const externalDir = path.join(base, 'm');
+  fs.mkdirSync(externalDir, { recursive: true });
+  const externalCompiler = path.join(externalDir, 'cxx-wrapper');
+  fs.writeFileSync(externalCompiler, '#!/bin/sh\nexec c++ "$@"\n');
+  fs.chmodSync(externalCompiler, 0o755);
+  const worktree2 = path.join(base, 'z', 'wt2');
+  fs.mkdirSync(path.dirname(worktree2), { recursive: true });
   runGit(['worktree', 'add', '-q', '-b', 'wt2', worktree2], repo);
+
+  const externalTool = fs.realpathSync(externalCompiler);
+  const localToolRepo = fs.realpathSync(path.join(repo, 'ccache'));
+  const localToolWt2 = fs.realpathSync(path.join(worktree2, 'ccache'));
+  // Raw canonical ordering flips between worktrees relative to the external
+  // compiler, while portable storage order keeps the external tool first.
+  assert.equal(localToolRepo < externalTool, true);
+  assert.equal(externalTool < localToolWt2, true);
+  assert.equal(externalTool < 'ccache', true);
 
   const prepared = [];
   for (const root of [repo, worktree2]) {
@@ -679,6 +708,7 @@ anchor_add_manifest(NAME anchor_manifest)
       '-G',
       'Ninja',
       `-DANCHOR_CMAKE_DIR=${cmakeDir}`,
+      `-DCMAKE_CXX_COMPILER=${externalCompiler}`,
     ]);
     assert.equal(configure.status, 0, `configure failed:\n${configure.stdout}\n${configure.stderr}`);
     const build = runCommand('cmake', ['--build', buildDir]);
@@ -711,6 +741,13 @@ anchor_add_manifest(NAME anchor_manifest)
   assert.equal(prepared[0].fingerprintText, prepared[1].fingerprintText);
   const firstDoc = JSON.parse(prepared[0].fingerprintText);
   assert.match(firstDoc.digest, /^[0-9a-f]{64}$/);
+  const toolPaths = firstDoc.details.tools.map((tool) => tool.path);
+  assert.ok(toolPaths.includes('ccache'));
+  assert.ok(toolPaths.includes(externalTool));
+  assert.deepEqual(
+    toolPaths,
+    [...toolPaths].sort((left, right) => (left < right ? -1 : left > right ? 1 : 0)),
+  );
   for (const root of [repo, worktree2]) {
     const realRoot = fs.realpathSync(root);
     assert.equal(prepared[0].fingerprintText.includes(realRoot), false);

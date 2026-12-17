@@ -447,6 +447,7 @@ export async function observeEffectiveDependencies(options) {
   const {
     traceObservations,
     traceOutputs,
+    traceFollowOutputs = [],
     declaredDependencies,
     suppressedPaths,
     repository,
@@ -462,6 +463,15 @@ export async function observeEffectiveDependencies(options) {
       // Fall back to the raw resolved path below.
     }
     outputNoFollow.add(path.resolve(rawPath));
+  }
+  const outputFollow = new Set();
+  for (const rawPath of traceFollowOutputs) {
+    try {
+      outputFollow.add(repository.canonicalize(rawPath));
+    } catch {
+      // Fall back to the raw resolved path below.
+    }
+    outputFollow.add(path.resolve(rawPath));
   }
   const suppressed = new Set();
   for (const suppressedPath of suppressedPaths) {
@@ -481,7 +491,16 @@ export async function observeEffectiveDependencies(options) {
     }
     return entry;
   };
+  const isSuppressed = (absPath) => {
+    if (suppressed.has(absPath)) return true;
+    try {
+      return suppressed.has(repository.canonicalize(absPath));
+    } catch {
+      return false;
+    }
+  };
   const addTraceKind = (absPath, kind) => {
+    if (isSuppressed(absPath)) return;
     const storage = repository.toStorageNoFollow(absPath);
     const entry = getEntry(storage, absPath);
     entry.kinds.add(kind);
@@ -513,6 +532,7 @@ export async function observeEffectiveDependencies(options) {
       if (
         followAbs !== noFollowAbs &&
         !outputNoFollow.has(followAbs) &&
+        !outputFollow.has(followAbs) &&
         (traceObservation.kind === 'content' ||
           traceObservation.kind === 'directory' ||
           (traceObservation.kind === 'metadata' && traceObservation.follow))
@@ -521,7 +541,7 @@ export async function observeEffectiveDependencies(options) {
       }
       continue;
     }
-    if (outputNoFollow.has(followAbs)) continue;
+    if (outputNoFollow.has(followAbs) || outputFollow.has(followAbs)) continue;
     if (suppressed.has(followAbs)) continue;
     if (traceObservation.kind === 'content') {
       addTraceKind(noFollowAbs, 'content');
