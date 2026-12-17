@@ -1,0 +1,11 @@
+{
+  "node --test tests/test_cache_selection.test.js": {},
+  "node --test tests/test_cli_manifest.test.js": {},
+  "node --test tests/test_cmake_makefiles.test.js": {},
+  "node --test tests/test_cmake_manifest.test.js": {},
+  "node --test tests/test_hash_pool.test.js": {},
+  "node --test tests/test_packaging_docs.test.js": {},
+  "node --test tests/test_reporting.test.js": {},
+  "node --test tests/test_repository_context.test.js": {},
+  "node --test tests/test_trace.test.js": {}
+}
