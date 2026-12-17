@@ -1,0 +1,3 @@
+#pragma once
+
+#define FIXTURE_GENERATED_VALUE 7
