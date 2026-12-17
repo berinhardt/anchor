@@ -314,6 +314,18 @@ export function createRepositoryContext(manifestPath, options = {}) {
       return canonical;
     },
 
+    toStorageResolved(absPath) {
+      const base = physicalRoot ?? canonicalManifestDir;
+      const resolved = path.resolve(
+        path.isAbsolute(absPath) ? absPath : path.resolve(base, absPath),
+      );
+      if (inGit && isInside(resolved, physicalRoot)) {
+        const relative = path.relative(physicalRoot, resolved);
+        return relative === '' ? '.' : toPosix(relative);
+      }
+      return resolved;
+    },
+
     fromStorage(storage) {
       if (path.isAbsolute(storage)) {
         return canonicalPathNoFollow(storage);

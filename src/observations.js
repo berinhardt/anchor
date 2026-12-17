@@ -448,6 +448,7 @@ export async function observeEffectiveDependencies(options) {
     traceObservations,
     traceOutputs,
     traceFollowOutputs = [],
+    traceOutputEvents = null,
     declaredDependencies,
     suppressedPaths,
     repository,
@@ -456,22 +457,30 @@ export async function observeEffectiveDependencies(options) {
     ? options.observation
     : asObservationContext(options.obsCache, options.hashPool, options.metrics);
   const outputNoFollow = new Set();
-  for (const rawPath of traceOutputs) {
-    try {
-      outputNoFollow.add(repository.canonicalizeNoFollow(rawPath));
-    } catch {
-      // Fall back to the raw resolved path below.
-    }
-    outputNoFollow.add(path.resolve(rawPath));
-  }
   const outputFollow = new Set();
-  for (const rawPath of traceFollowOutputs) {
-    try {
-      outputFollow.add(repository.canonicalize(rawPath));
-    } catch {
-      // Fall back to the raw resolved path below.
+  if (Array.isArray(traceOutputEvents)) {
+    for (const event of traceOutputEvents) {
+      if (event.noFollowPath) outputNoFollow.add(event.noFollowPath);
+      if (event.path) outputNoFollow.add(path.resolve(event.path));
+      if (event.follow && event.followPath) outputFollow.add(event.followPath);
     }
-    outputFollow.add(path.resolve(rawPath));
+  } else {
+    for (const rawPath of traceOutputs) {
+      try {
+        outputNoFollow.add(repository.canonicalizeNoFollow(rawPath));
+      } catch {
+        // Fall back to the raw resolved path below.
+      }
+      outputNoFollow.add(path.resolve(rawPath));
+    }
+    for (const rawPath of traceFollowOutputs) {
+      try {
+        outputFollow.add(repository.canonicalize(rawPath));
+      } catch {
+        // Fall back to the raw resolved path below.
+      }
+      outputFollow.add(path.resolve(rawPath));
+    }
   }
   const suppressed = new Set();
   for (const suppressedPath of suppressedPaths) {
@@ -499,9 +508,11 @@ export async function observeEffectiveDependencies(options) {
       return false;
     }
   };
-  const addTraceKind = (absPath, kind) => {
+  const addTraceKind = (absPath, kind, resolved = false) => {
     if (isSuppressed(absPath)) return;
-    const storage = repository.toStorageNoFollow(absPath);
+    const storage = resolved
+      ? repository.toStorageResolved(absPath)
+      : repository.toStorageNoFollow(absPath);
     const entry = getEntry(storage, absPath);
     entry.kinds.add(kind);
   };
@@ -510,9 +521,25 @@ export async function observeEffectiveDependencies(options) {
     const rawPath = traceObservation.path;
     let followAbs;
     let noFollowAbs;
+    const hasNoFollowResolution = typeof traceObservation.noFollowPath === 'string';
+    const hasFollowResolution = typeof traceObservation.followPath === 'string';
+    const needsFollow =
+      traceObservation.kind === 'content' ||
+      traceObservation.kind === 'directory' ||
+      (traceObservation.kind === 'metadata' && traceObservation.follow);
     try {
-      followAbs = repository.canonicalize(rawPath);
-      noFollowAbs = repository.canonicalizeNoFollow(rawPath);
+      if (hasNoFollowResolution) {
+        noFollowAbs = traceObservation.noFollowPath;
+      } else {
+        noFollowAbs = repository.canonicalizeNoFollow(rawPath);
+      }
+      if (hasFollowResolution) {
+        followAbs = traceObservation.followPath;
+      } else if (!needsFollow && hasNoFollowResolution) {
+        followAbs = noFollowAbs;
+      } else {
+        followAbs = repository.canonicalize(rawPath);
+      }
     } catch (error) {
       return {
         complete: false,
@@ -533,28 +560,28 @@ export async function observeEffectiveDependencies(options) {
         followAbs !== noFollowAbs &&
         !outputNoFollow.has(followAbs) &&
         !outputFollow.has(followAbs) &&
-        (traceObservation.kind === 'content' ||
-          traceObservation.kind === 'directory' ||
-          (traceObservation.kind === 'metadata' && traceObservation.follow))
+        needsFollow
       ) {
-        addTraceKind(followAbs, traceObservation.kind);
+        addTraceKind(followAbs, traceObservation.kind, hasFollowResolution);
       }
       continue;
     }
     if (outputNoFollow.has(followAbs) || outputFollow.has(followAbs)) continue;
     if (suppressed.has(followAbs)) continue;
     if (traceObservation.kind === 'content') {
-      addTraceKind(noFollowAbs, 'content');
+      addTraceKind(noFollowAbs, 'content', hasNoFollowResolution);
     } else if (traceObservation.kind === 'directory') {
-      addTraceKind(noFollowAbs, 'directory');
+      addTraceKind(noFollowAbs, 'directory', hasNoFollowResolution);
     } else if (traceObservation.kind === 'existence') {
-      addTraceKind(noFollowAbs, 'existence');
+      addTraceKind(noFollowAbs, 'existence', hasNoFollowResolution);
     } else if (traceObservation.kind === 'metadata') {
       if (traceObservation.follow) {
-        addTraceKind(followAbs, 'metadata');
-        if (noFollowAbs !== followAbs) addTraceKind(noFollowAbs, 'metadata');
+        addTraceKind(followAbs, 'metadata', hasFollowResolution);
+        if (noFollowAbs !== followAbs) {
+          addTraceKind(noFollowAbs, 'metadata', hasNoFollowResolution);
+        }
       } else {
-        addTraceKind(noFollowAbs, 'metadata');
+        addTraceKind(noFollowAbs, 'metadata', hasNoFollowResolution);
       }
     }
   }

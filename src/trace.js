@@ -480,6 +480,7 @@ const O_FLAGS = {
   O_WRONLY: 0o1,
   O_RDWR: 0o2,
   O_CREAT: 0o100,
+  O_EXCL: 0o200,
   O_TRUNC: 0o1000,
   O_APPEND: 0o2000,
   O_DIRECTORY: 0o200000,
@@ -495,6 +496,7 @@ function parseOpenFlags(flagsToken) {
     .map((part) => part.trim());
   let accessMode = 0;
   let create = false;
+  let exclude = false;
   let trunc = false;
   let append = false;
   let tmpfile = false;
@@ -507,6 +509,7 @@ function parseOpenFlags(flagsToken) {
     else if (token === 'O_RDWR') accessMode = 2;
     else if (token === 'O_RDONLY') accessMode = 0;
     else if (token === 'O_CREAT') create = true;
+    else if (token === 'O_EXCL') exclude = true;
     else if (token === 'O_TRUNC') trunc = true;
     else if (token === 'O_APPEND') append = true;
     else if (token === 'O_TMPFILE') tmpfile = true;
@@ -519,6 +522,7 @@ function parseOpenFlags(flagsToken) {
       const mode = numeric & 3;
       if (mode === 1 || mode === 2) accessMode = mode;
       if (numeric & O_FLAGS.O_CREAT) create = true;
+      if (numeric & O_FLAGS.O_EXCL) exclude = true;
       if (numeric & O_FLAGS.O_TRUNC) trunc = true;
       if (numeric & O_FLAGS.O_APPEND) append = true;
       if (numeric & O_FLAGS.O_DIRECTORY) directory = true;
@@ -531,6 +535,7 @@ function parseOpenFlags(flagsToken) {
   return {
     accessMode,
     create,
+    exclude,
     trunc,
     append,
     tmpfile,
@@ -591,27 +596,31 @@ function createRootProc(initialCwd) {
 
 function addObservation(state, rawPath, kind, options = {}) {
   if (!rawPath || isExcludedPath(rawPath, state.excludedRoots)) return;
-  let entry = state.observations.get(rawPath);
-  if (!entry) {
-    entry = {
-      content: false,
-      metadataFollow: false,
-      metadataNoFollow: false,
-      directory: false,
-      existence: false,
-    };
-    state.observations.set(rawPath, entry);
+  state.observationEvents.push({
+    path: rawPath,
+    kind,
+    follow: kind === 'metadata' ? options.follow !== false : false,
+    seq: state.seq,
+  });
+}
+
+function addPathChange(state, targetPath, change) {
+  if (!targetPath || isExcludedPath(targetPath, state.excludedRoots)) return;
+  let changes = state.pathChanges.get(targetPath);
+  if (!changes) {
+    changes = [];
+    state.pathChanges.set(targetPath, changes);
   }
-  if (kind === 'metadata') {
-    if (options.follow === false) entry.metadataNoFollow = true;
-    else entry.metadataFollow = true;
-  } else if (kind === 'content') {
-    entry.content = true;
-  } else if (kind === 'directory') {
-    entry.directory = true;
-  } else if (kind === 'existence') {
-    entry.existence = true;
-  }
+  changes.push({ ...change, seq: state.seq });
+}
+
+function recordOutputEvent(state, rawPath, options) {
+  if (!rawPath || isExcludedPath(rawPath, state.excludedRoots)) return;
+  state.outputEvents.push({
+    path: rawPath,
+    follow: Boolean(options.follow),
+    seq: state.seq,
+  });
 }
 
 function addOutput(state, rawPath, options = {}) {
@@ -623,6 +632,7 @@ function addOutput(state, rawPath, options = {}) {
   } else {
     state.outputs.set(rawPath, { follow: Boolean(options.follow) });
   }
+  recordOutputEvent(state, rawPath, options);
   if (options.parent) {
     const parent = path.dirname(rawPath);
     if (parent && parent !== rawPath && !isExcludedPath(parent, state.excludedRoots)) {
@@ -632,6 +642,7 @@ function addOutput(state, rawPath, options = {}) {
       } else {
         state.outputs.set(parent, { follow: Boolean(options.follow) });
       }
+      recordOutputEvent(state, parent, options);
     }
   }
 }
@@ -734,6 +745,9 @@ function handleOpen(record, parsed, proc, state, dirfdArg, pathArg, flagsArg) {
     path: rawPath,
     cloexec: flags.cloexec,
   });
+  if (flags.create && flags.exclude) {
+    addPathChange(state, rawPath, { op: 'nonsymlink' });
+  }
   if (isExcludedPath(rawPath, state.excludedRoots)) return;
   if (!flags.directory && !flags.pathOnly && (flags.accessMode === 0 || flags.accessMode === 2)) {
     addObservation(state, rawPath, 'content');
@@ -877,6 +891,23 @@ function handleRename(record, oldPath, newPath, state) {
   }
 }
 
+function recordRenameChange(state, name, args, oldPath, newPath, result) {
+  if (!result.success) return;
+  if (name === 'renameat2') {
+    const flagsToken = args[4] ?? '';
+    if (
+      hasFlagToken(flagsToken, 'RENAME_EXCHANGE', 0x2) ||
+      hasFlagToken(flagsToken, 'RENAME_EXCHANGE')
+    ) {
+      addPathChange(state, oldPath, { op: 'unknown' });
+      addPathChange(state, newPath, { op: 'unknown' });
+      return;
+    }
+  }
+  addPathChange(state, oldPath, { op: 'removed' });
+  addPathChange(state, newPath, { op: 'renameFrom', from: oldPath });
+}
+
 const PROBE_SYSCALL_SPECS = new Map([
   ['stat', { pathArg: 0, follow: true }],
   ['lstat', { pathArg: 0, follow: false }],
@@ -959,6 +990,7 @@ function processRecord(rawRecord, state) {
     throw new TraceParseError(`unmodeled syscall ${name}`);
   }
 
+  state.seq += 1;
   const proc = getProc(rawRecord.pid, state);
   const result = parseResult(record.result);
 
@@ -980,6 +1012,18 @@ function processRecord(rawRecord, state) {
       parent: Boolean(mutationSpec.parent),
       follow,
     });
+    if (result.success) {
+      if (name === 'unlink' || name === 'unlinkat' || name === 'rmdir') {
+        addPathChange(state, rawPath, { op: 'removed' });
+      } else if (
+        name === 'mkdir' ||
+        name === 'mkdirat' ||
+        name === 'mknod' ||
+        name === 'mknodat'
+      ) {
+        addPathChange(state, rawPath, { op: 'nonsymlink' });
+      }
+    }
     return;
   }
 
@@ -1244,6 +1288,7 @@ function processRecord(rawRecord, state) {
       );
       if (newPath === null) return;
       handleRename(record, oldPath, newPath, state);
+      recordRenameChange(state, name, args, oldPath, newPath, result);
       return;
     }
     case 'renameat':
@@ -1265,6 +1310,7 @@ function processRecord(rawRecord, state) {
       );
       if (newPath === null) return;
       handleRename(record, oldPath, newPath, state);
+      recordRenameChange(state, name, args, oldPath, newPath, result);
       return;
     }
     case 'link':
@@ -1286,11 +1332,20 @@ function processRecord(rawRecord, state) {
       );
       if (newPath === null) return;
       if (result.success) {
+        const flagsToken = isLinkat ? args[4] ?? '' : '';
+        const followSource =
+          isLinkat &&
+          (hasFlagToken(flagsToken, 'AT_SYMLINK_FOLLOW', 0x400) ||
+            hasFlagToken(flagsToken, 'AT_SYMLINK_FOLLOW'));
         addOutput(state, newPath, { parent: true });
+        addPathChange(state, newPath, {
+          op: 'linkFrom',
+          from: oldPath,
+          followSource,
+        });
       } else {
         recordPathFailure(state, newPath, result, true);
       }
-      void oldPath;
       return;
     }
     case 'symlink':
@@ -1303,6 +1358,11 @@ function processRecord(rawRecord, state) {
         SYMLINK_SYSCALL_SPECS.get(name),
       );
       if (newPath === null) return;
+      if (result.success) {
+        const target = parseCString(args[0]);
+        if (target === null) throw new TraceParseError('NULL symlink target');
+        addPathChange(state, newPath, { op: 'symlink', target });
+      }
       handlePathMutation(record, newPath, state, { parent: true });
       return;
     }
@@ -1474,13 +1534,261 @@ function normalizeTraceLine(line) {
   return { pid: null, rest: line };
 }
 
+function probeLiveComponent(candidate) {
+  let stat;
+  try {
+    stat = fs.lstatSync(candidate);
+  } catch (error) {
+    if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') {
+      return { kind: 'nonsymlink' };
+    }
+    if (error?.code === 'ELOOP') {
+      return { kind: 'ambiguous', reason: `symlink loop at ${candidate}` };
+    }
+    return { kind: 'nonsymlink' };
+  }
+  if (!stat.isSymbolicLink()) return { kind: 'nonsymlink' };
+  try {
+    return { kind: 'symlink', target: fs.readlinkSync(candidate) };
+  } catch (error) {
+    return {
+      kind: 'ambiguous',
+      reason: `cannot read symlink ${candidate}: ${error?.code ?? error?.message ?? error}`,
+    };
+  }
+}
+
+function describeChangeState(change, state, liveCandidate, liveReliable) {
+  if (change.op === 'symlink') {
+    return { kind: 'symlink', target: change.target };
+  }
+  if (change.op === 'nonsymlink' || change.op === 'removed') {
+    return { kind: 'nonsymlink' };
+  }
+  if (change.op === 'unknown') {
+    return {
+      kind: 'ambiguous',
+      reason: `symlink state for ${liveCandidate} was exchanged by rename`,
+    };
+  }
+  if (change.op === 'renameFrom' || change.op === 'linkFrom') {
+    if (change.op === 'linkFrom' && change.followSource) {
+      return { kind: 'nonsymlink' };
+    }
+    const source = lookupPathStateAt(change.from, state, change.seq - 1, {
+      ignoreSeq: change.seq,
+      allowLive: false,
+    });
+    if (source.kind === 'symlink') return source;
+    if (source.kind === 'ambiguous') return source;
+    if (source.kind === 'nonsymlink') return source;
+    if (change.op === 'renameFrom') {
+      if (!liveReliable) {
+        return {
+          kind: 'ambiguous',
+          reason: `cannot resolve moved symlink state for ${liveCandidate}`,
+        };
+      }
+      return probeLiveComponent(liveCandidate);
+    }
+    const sourceChanges = state.pathChanges.get(change.from) ?? [];
+    if (sourceChanges.some((entry) => entry.seq > change.seq)) {
+      return {
+        kind: 'ambiguous',
+        reason: `source symlink state for ${change.from} changed after link`,
+      };
+    }
+    return probeLiveComponent(change.from);
+  }
+  return {
+    kind: 'ambiguous',
+    reason: `unknown symlink change for ${liveCandidate}`,
+  };
+}
+
+function lookupPathStateAt(candidate, state, seq, options = {}) {
+  const changes = state.pathChanges.get(candidate) ?? [];
+  let latestBefore = null;
+  let anyAfter = false;
+  for (const change of changes) {
+    if (change.seq <= seq) {
+      latestBefore = change;
+    } else if (change.seq !== options.ignoreSeq) {
+      anyAfter = true;
+    }
+  }
+  if (latestBefore) {
+    return describeChangeState(
+      latestBefore,
+      state,
+      options.liveCandidate ?? candidate,
+      !anyAfter && options.allowLive !== false,
+    );
+  }
+  if (anyAfter) {
+    return {
+      kind: 'ambiguous',
+      reason: `symlink state for ${candidate} changed after access`,
+    };
+  }
+  if (options.allowLive === false) return { kind: 'live' };
+  return probeLiveComponent(options.liveCandidate ?? candidate);
+}
+
+function resolveAbsoluteWithHistory(rawPath, state, seq, options = {}) {
+  const followFinal = options.followFinal !== false;
+  const seen = options.seen ?? new Set();
+  const depth = options.depth ?? 0;
+  if (depth > 40) {
+    return { unresolved: 'symlink loop' };
+  }
+  const absolute = path.resolve(rawPath);
+  const root = path.parse(absolute).root;
+  const parts = absolute
+    .slice(root.length)
+    .split(path.sep)
+    .filter((part) => part.length > 0);
+  let current = root;
+  for (let index = 0; index < parts.length; index += 1) {
+    const part = parts[index];
+    const candidate =
+      current === path.sep ? `${path.sep}${part}` : path.join(current, part);
+    const isLast = index === parts.length - 1;
+    if (isLast && !followFinal) {
+      return { resolved: candidate };
+    }
+    const componentState = lookupPathStateAt(candidate, state, seq);
+    if (componentState.kind === 'ambiguous') {
+      return { unresolved: componentState.reason };
+    }
+    if (componentState.kind === 'symlink') {
+      if (seen.has(candidate)) {
+        return { unresolved: `symlink loop at ${candidate}` };
+      }
+      if (componentState.target === '') {
+        return { unresolved: `empty symlink target at ${candidate}` };
+      }
+      const nextSeen = new Set(seen);
+      nextSeen.add(candidate);
+      const targetPath = path.isAbsolute(componentState.target)
+        ? path.resolve(componentState.target)
+        : path.resolve(current, componentState.target);
+      const rest = parts.slice(index + 1);
+      const combined = rest.length > 0 ? path.join(targetPath, ...rest) : targetPath;
+      return resolveAbsoluteWithHistory(combined, state, seq, {
+        followFinal,
+        seen: nextSeen,
+        depth: depth + 1,
+      });
+    }
+    current = candidate;
+  }
+  return { resolved: current };
+}
+
+function finalizeTraceState(state) {
+  const observations = [];
+  const seenObservations = new Set();
+  for (const event of state.observationEvents) {
+    const noFollow = resolveAbsoluteWithHistory(event.path, state, event.seq, {
+      followFinal: false,
+    });
+    if (noFollow.unresolved) {
+      return {
+        error: `cannot resolve path for ${event.path}: ${noFollow.unresolved}`,
+      };
+    }
+    const needsFollow =
+      event.kind === 'content' ||
+      event.kind === 'directory' ||
+      (event.kind === 'metadata' && event.follow);
+    let followPath = null;
+    if (needsFollow) {
+      const followed = resolveAbsoluteWithHistory(event.path, state, event.seq, {
+        followFinal: true,
+      });
+      if (followed.unresolved) {
+        return {
+          error: `cannot resolve followed path for ${event.path}: ${followed.unresolved}`,
+        };
+      }
+      followPath = followed.resolved;
+    }
+    const observation = { path: event.path, kind: event.kind };
+    if (event.kind === 'metadata') observation.follow = event.follow;
+    observation.noFollowPath = noFollow.resolved;
+    if (followPath !== null) observation.followPath = followPath;
+    const key = JSON.stringify([
+      observation.path,
+      observation.kind,
+      observation.follow ?? null,
+      observation.noFollowPath,
+      observation.followPath ?? null,
+    ]);
+    if (seenObservations.has(key)) continue;
+    seenObservations.add(key);
+    observations.push(observation);
+  }
+
+  const outputEvents = [];
+  const seenOutputs = new Set();
+  for (const event of state.outputEvents) {
+    const noFollow = resolveAbsoluteWithHistory(event.path, state, event.seq, {
+      followFinal: false,
+    });
+    if (noFollow.unresolved) {
+      return {
+        error: `cannot resolve output path for ${event.path}: ${noFollow.unresolved}`,
+      };
+    }
+    let followPath = null;
+    if (event.follow) {
+      const followed = resolveAbsoluteWithHistory(event.path, state, event.seq, {
+        followFinal: true,
+      });
+      if (followed.unresolved) {
+        return {
+          error: `cannot resolve followed output path for ${event.path}: ${followed.unresolved}`,
+        };
+      }
+      followPath = followed.resolved;
+    }
+    const entry = {
+      path: event.path,
+      noFollowPath: noFollow.resolved,
+      follow: event.follow,
+    };
+    if (followPath !== null) entry.followPath = followPath;
+    const key = JSON.stringify([
+      entry.path,
+      entry.noFollowPath,
+      entry.follow,
+      entry.followPath ?? null,
+    ]);
+    if (seenOutputs.has(key)) continue;
+    seenOutputs.add(key);
+    outputEvents.push(entry);
+  }
+
+  const outputs = [];
+  const followOutputs = [];
+  for (const [rawPath, entry] of state.outputs) {
+    outputs.push(rawPath);
+    if (entry.follow) followOutputs.push(rawPath);
+  }
+  return { observations, outputs, followOutputs, outputEvents };
+}
+
 export function parseTraceText(text, options = {}) {
   const state = {
     initialCwd: options.initialCwd ?? process.cwd(),
     excludedRoots: (options.excludedRoots ?? []).map((root) => path.resolve(root)),
     processes: new Map(),
     rootPid: null,
-    observations: new Map(),
+    seq: 0,
+    observationEvents: [],
+    outputEvents: [],
+    pathChanges: new Map(),
     outputs: new Map(),
   };
   try {
@@ -1547,36 +1855,28 @@ export function parseTraceText(text, options = {}) {
       observations: [],
       outputs: [],
       followOutputs: [],
-      syscallCount: 0,
+      outputEvents: [],
     };
   }
 
-  const observations = [];
-  for (const [rawPath, entry] of state.observations) {
-    if (entry.content) observations.push({ path: rawPath, kind: 'content' });
-    if (entry.metadataFollow) {
-      observations.push({ path: rawPath, kind: 'metadata', follow: true });
-    }
-    if (entry.metadataNoFollow) {
-      observations.push({ path: rawPath, kind: 'metadata', follow: false });
-    }
-    if (entry.directory) observations.push({ path: rawPath, kind: 'directory' });
-    if (entry.existence) {
-      observations.push({ path: rawPath, kind: 'existence' });
-    }
-  }
-  const outputs = [];
-  const followOutputs = [];
-  for (const [rawPath, entry] of state.outputs) {
-    outputs.push(rawPath);
-    if (entry.follow) followOutputs.push(rawPath);
+  const finalized = finalizeTraceState(state);
+  if (finalized.error) {
+    return {
+      untraceable: true,
+      reason: finalized.error,
+      observations: [],
+      outputs: [],
+      followOutputs: [],
+      outputEvents: [],
+    };
   }
   return {
     untraceable: false,
     reason: null,
-    observations,
-    outputs,
-    followOutputs,
+    observations: finalized.observations,
+    outputs: finalized.outputs,
+    followOutputs: finalized.followOutputs,
+    outputEvents: finalized.outputEvents,
   };
 }
 
