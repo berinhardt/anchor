@@ -13,10 +13,12 @@ successful run. The repository test gate is `./tests/run.sh`.
 - `strace` with ptrace permission for runtime dependency tracing. Anchor probes
   trace capability before running tests; if `strace` is absent or ptrace is
   denied, every test runs untraced and uncached with a warning instead of
-  failing.
-- For the CMake manifest helper: CMake >= 3.27 with either the Ninja/Ninja
-  Multi-Config or Unix Makefiles generator (`ninja` or `make`). Set
-  `CMAKE_EXPORT_COMPILE_COMMANDS ON` before creating targets.
+  failing. Untraced runs never skip, never write records, and preserve existing
+  records for passing tests (failed tests still invalidate them).
+- For the CMake manifest helper: CMake >= 3.27 with either the Ninja or Unix
+  Makefiles generator (`ninja` or `make`). Other generators are rejected with
+  an unsupported-generator error. Set `CMAKE_EXPORT_COMPILE_COMMANDS ON` before
+  creating targets.
 
 ## CLI usage
 
@@ -230,9 +232,9 @@ anchor_add_manifest(NAME anchor_manifest)  # optional: OUTPUT <path>
   compiler depfiles: Ninja uses `ninja -t deps` with validated `VALID` entries,
   and Unix Makefiles uses fresh compiler-produced `.o.d` depfiles tied to
   `compile_commands.json` outputs rather than lagging consolidated dependency
-  files. Ninja, Ninja Multi-Config, and Unix Makefiles are supported; missing,
-  stale, malformed, or unassociated depfiles and unsupported generators fail
-  clearly.
+  files. Ninja and Unix Makefiles are supported; missing, stale, malformed, or
+  unassociated depfiles and unsupported generators (including Ninja
+  Multi-Config) fail clearly.
 - Every enabled test needs a resolved command argv and working directory.
   Disabled tests are omitted. Each generated command preserves the exact CTest
   argv shell-quoted (no argument path rewriting), prefixes
@@ -244,7 +246,11 @@ anchor_add_manifest(NAME anchor_manifest)  # optional: OUTPUT <path>
   toolchain/build fingerprint file under `build/.anchor/fingerprints/`. The
   fingerprint digest covers compiler/linker executable identity, content hash,
   version output, resolved compile/link command flags, build type/configuration,
-  and generator. One target per test source gives per-file granularity;
+  and generator. Repository-internal paths in fingerprint contents, commands,
+  and `CMAKE_*` cache entries are canonicalized through the shared repository
+  context, so linked worktrees agree on fingerprints for equivalent builds while
+  toolchain or build-configuration changes still change the digest. One target
+  per test source gives per-file granularity;
   monolithic targets get target-wide replacements. Tests whose executable or
   matched tokens are outside the CMake graph get an empty replacement map.
 - Missing commands/depfiles, stale depfiles, ambiguous target matches,

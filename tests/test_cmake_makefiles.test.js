@@ -349,7 +349,7 @@ test('Unix Makefiles coverage rejects unsupported generators, duplicate commands
     ]);
     assert.notEqual(result.status, 0);
     assert.match(result.stderr, /unsupported CMake generator "Xcode"/i);
-    assert.match(result.stderr, /supports Ninja, Ninja Multi-Config, and Unix Makefiles/i);
+    assert.match(result.stderr, /supports only Ninja and Unix Makefiles/i);
     assert.equal(fs.existsSync(manifestPath), false);
   }
 

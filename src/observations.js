@@ -42,6 +42,19 @@ export class ObservationCache {
   }
 }
 
+export class ObservationContext {
+  constructor(obsCache, hashPool, metrics) {
+    this.obsCache = obsCache;
+    this.hashPool = hashPool;
+    this.metrics = metrics;
+  }
+}
+
+function asObservationContext(value, hashPool, metrics) {
+  if (value instanceof ObservationContext) return value;
+  return new ObservationContext(value, hashPool, metrics);
+}
+
 function isAbsentError(error) {
   return error?.code === 'ENOENT' || error?.code === 'ENOTDIR' || error?.code === 'ELOOP';
 }
@@ -77,29 +90,19 @@ function pathFingerprint(absPath) {
   return `F:${follow}|L:${fingerprintFromStat(lstat)}|T:${target}`;
 }
 
-function typeFromStat(stat) {
-  if (stat.isFile()) return 'file';
-  if (stat.isDirectory()) return 'directory';
-  if (stat.isSymbolicLink()) return 'symlink';
-  if (stat.isFIFO()) return 'fifo';
-  if (stat.isSocket()) return 'socket';
-  if (stat.isCharacterDevice()) return 'character';
-  if (stat.isBlockDevice()) return 'block';
+function typeFromEntry(entry) {
+  if (entry.isFile()) return 'file';
+  if (entry.isDirectory()) return 'directory';
+  if (entry.isSymbolicLink()) return 'symlink';
+  if (entry.isFIFO()) return 'fifo';
+  if (entry.isSocket()) return 'socket';
+  if (entry.isCharacterDevice()) return 'character';
+  if (entry.isBlockDevice()) return 'block';
   return 'unknown';
 }
 
-function typeFromDirent(dirent) {
-  if (dirent.isFile()) return 'file';
-  if (dirent.isDirectory()) return 'directory';
-  if (dirent.isSymbolicLink()) return 'symlink';
-  if (dirent.isFIFO()) return 'fifo';
-  if (dirent.isSocket()) return 'socket';
-  if (dirent.isCharacterDevice()) return 'character';
-  if (dirent.isBlockDevice()) return 'block';
-  return 'unknown';
-}
-
-async function observeContent(absPath, initialStat, hashPool, metrics) {
+async function observeContent(absPath, initialStat, observation) {
+  const { hashPool, metrics } = observation;
   let currentStat = initialStat;
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const beforeFingerprint = fingerprintFromStat(currentStat);
@@ -136,7 +139,8 @@ async function observeContent(absPath, initialStat, hashPool, metrics) {
   return { state: 'unstable' };
 }
 
-function observeDirectory(absPath, initialStat, metrics) {
+function observeDirectory(absPath, initialStat, observation) {
+  const { metrics } = observation;
   let currentStat = initialStat;
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const beforeFingerprint = fingerprintFromStat(currentStat);
@@ -150,10 +154,10 @@ function observeDirectory(absPath, initialStat, metrics) {
 
     const pairs = [];
     for (const dirent of dirents) {
-      let entryType = typeFromDirent(dirent);
+      let entryType = typeFromEntry(dirent);
       if (entryType === 'unknown') {
         try {
-          entryType = typeFromStat(
+          entryType = typeFromEntry(
             fs.lstatSync(path.join(absPath, dirent.name), { bigint: true }),
           );
         } catch (error) {
@@ -196,7 +200,8 @@ function observeDirectory(absPath, initialStat, metrics) {
   return { state: 'unstable' };
 }
 
-function observeMetadata(absPath, metrics) {
+function observeMetadata(absPath, observation) {
+  const { metrics } = observation;
   for (let attempt = 0; attempt < 2; attempt += 1) {
     let beforeStat;
     try {
@@ -232,7 +237,7 @@ function observeMetadata(absPath, metrics) {
     return {
       state: 'observed',
       facet: {
-        type: typeFromStat(afterStat),
+        type: typeFromEntry(afterStat),
         mode: Number(afterStat.mode & 0o7777n),
         uid: Number(afterStat.uid),
         gid: Number(afterStat.gid),
@@ -247,14 +252,8 @@ function observeMetadata(absPath, metrics) {
   return { state: 'unstable' };
 }
 
-async function observePathImpl(
-  absPath,
-  requestedKinds,
-  obsCache,
-  hashPool,
-  metrics,
-  extraKinds = [],
-) {
+async function observePathImpl(absPath, requestedKinds, extraKinds, observation) {
+  const { obsCache, metrics } = observation;
   let stat;
   try {
     stat = fs.statSync(absPath, { bigint: true });
@@ -329,7 +328,7 @@ async function observePathImpl(
         facets.existence = 'EXISTS';
         continue;
       }
-      const observed = await observeContent(absPath, resultStat, hashPool, metrics);
+      const observed = await observeContent(absPath, resultStat, observation);
       if (observed.state !== 'observed') return observed;
       facets.content = observed.facet;
       resultStat = observed.stat;
@@ -339,37 +338,36 @@ async function observePathImpl(
         facets.existence = 'EXISTS';
         continue;
       }
-      const observed = observeDirectory(absPath, resultStat, metrics);
+      const observed = observeDirectory(absPath, resultStat, observation);
       if (observed.state !== 'observed') return observed;
       facets.directory = observed.facet;
       resultStat = observed.stat;
     } else if (kind === 'metadata') {
-      const observed = observeMetadata(absPath, metrics);
+      const observed = observeMetadata(absPath, observation);
       if (observed.state !== 'observed') return observed;
       facets.metadata = observed.facet;
     }
   }
 
-  if (!facets.existence) {
-    const finalFingerprint = pathFingerprint(absPath);
-    const prior = obsCache.entries.get(absPath);
-    let merged;
-    if (finalFingerprint && prior && prior.fingerprint === finalFingerprint) {
-      merged = { ...prior.facets, ...facets };
-    } else if (cachedFacets) {
-      merged = { ...cachedFacets, ...facets };
-    } else {
-      merged = { ...facets };
-    }
-    if (finalFingerprint) {
-      obsCache.entries.set(absPath, { fingerprint: finalFingerprint, facets: merged });
-    }
+  const finalFingerprint = pathFingerprint(absPath);
+  const prior = obsCache.entries.get(absPath);
+  let merged;
+  if (finalFingerprint && prior && prior.fingerprint === finalFingerprint) {
+    merged = { ...prior.facets, ...facets };
+  } else if (cachedFacets) {
+    merged = { ...cachedFacets, ...facets };
+  } else {
+    merged = { ...facets };
+  }
+  if (finalFingerprint) {
+    obsCache.entries.set(absPath, { fingerprint: finalFingerprint, facets: merged });
   }
 
   return { state: 'observed', facets };
 }
 
-export function observePath(absPath, kinds, obsCache, hashPool, metrics, extraKinds = []) {
+function observePathWithContext(absPath, kinds, extraKinds = [], observation) {
+  const { obsCache } = observation;
   const normalizedKinds = kinds === 'auto' ? 'auto' : [...new Set(kinds)].sort();
   const normalizedExtra = [...new Set(extraKinds)].sort();
   const kindKey =
@@ -382,10 +380,8 @@ export function observePath(absPath, kinds, obsCache, hashPool, metrics, extraKi
   const promise = observePathImpl(
     absPath,
     normalizedKinds,
-    obsCache,
-    hashPool,
-    metrics,
     normalizedExtra,
+    observation,
   ).finally(() => {
     obsCache.inFlight.delete(flightKey);
   });
@@ -393,20 +389,25 @@ export function observePath(absPath, kinds, obsCache, hashPool, metrics, extraKi
   return promise;
 }
 
+export function observePath(absPath, kinds, obsCache, hashPool, metrics, extraKinds = []) {
+  const observation = asObservationContext(obsCache, hashPool, metrics);
+  return observePathWithContext(absPath, kinds, extraKinds, observation);
+}
+
 export async function observeDeclaredDependencies(
   declaredDependencies,
-  obsCache,
+  obsCacheOrContext,
   hashPool,
   metrics,
 ) {
+  const observation = asObservationContext(obsCacheOrContext, hashPool, metrics);
   const results = await Promise.all(
     declaredDependencies.map(async (dependency) => {
-      const observed = await observePath(
+      const observed = await observePathWithContext(
         dependency.absolute,
         'auto',
-        obsCache,
-        hashPool,
-        metrics,
+        [],
+        observation,
       );
       if (observed.state !== 'observed') {
         return {
@@ -449,19 +450,18 @@ export async function observeEffectiveDependencies(options) {
     declaredDependencies,
     suppressedPaths,
     repository,
-    obsCache,
-    hashPool,
-    metrics,
   } = options;
-  const outputFollow = new Set();
+  const observation = options.observation
+    ? options.observation
+    : asObservationContext(options.obsCache, options.hashPool, options.metrics);
   const outputNoFollow = new Set();
   for (const rawPath of traceOutputs) {
     try {
-      outputFollow.add(repository.canonicalize(rawPath));
       outputNoFollow.add(repository.canonicalizeNoFollow(rawPath));
     } catch {
-      outputNoFollow.add(path.resolve(rawPath));
+      // Fall back to the raw resolved path below.
     }
+    outputNoFollow.add(path.resolve(rawPath));
   }
   const suppressed = new Set();
   for (const suppressedPath of suppressedPaths) {
@@ -487,8 +487,8 @@ export async function observeEffectiveDependencies(options) {
     entry.kinds.add(kind);
   };
 
-  for (const observation of traceObservations) {
-    const rawPath = observation.path;
+  for (const traceObservation of traceObservations) {
+    const rawPath = traceObservation.path;
     let followAbs;
     let noFollowAbs;
     try {
@@ -504,23 +504,33 @@ export async function observeEffectiveDependencies(options) {
       };
     }
     const normalizedRaw = path.resolve(rawPath);
-    if (
-      outputFollow.has(followAbs) ||
-      outputNoFollow.has(noFollowAbs) ||
-      outputFollow.has(normalizedRaw) ||
-      outputNoFollow.has(normalizedRaw)
-    ) {
+    const noFollowIsOutput =
+      outputNoFollow.has(noFollowAbs) || outputNoFollow.has(normalizedRaw);
+    if (noFollowIsOutput) {
+      // The no-follow path itself was created/modified/deleted/renamed by the
+      // test. If it is a symlink, a read through it still depends on its
+      // separately observed target unless that target is also an output.
+      if (
+        followAbs !== noFollowAbs &&
+        !outputNoFollow.has(followAbs) &&
+        (traceObservation.kind === 'content' ||
+          traceObservation.kind === 'directory' ||
+          (traceObservation.kind === 'metadata' && traceObservation.follow))
+      ) {
+        addTraceKind(followAbs, traceObservation.kind);
+      }
       continue;
     }
+    if (outputNoFollow.has(followAbs)) continue;
     if (suppressed.has(followAbs)) continue;
-    if (observation.kind === 'content') {
+    if (traceObservation.kind === 'content') {
       addTraceKind(noFollowAbs, 'content');
-    } else if (observation.kind === 'directory') {
+    } else if (traceObservation.kind === 'directory') {
       addTraceKind(noFollowAbs, 'directory');
-    } else if (observation.kind === 'existence') {
+    } else if (traceObservation.kind === 'existence') {
       addTraceKind(noFollowAbs, 'existence');
-    } else if (observation.kind === 'metadata') {
-      if (observation.follow) {
+    } else if (traceObservation.kind === 'metadata') {
+      if (traceObservation.follow) {
         addTraceKind(followAbs, 'metadata');
         if (noFollowAbs !== followAbs) addTraceKind(noFollowAbs, 'metadata');
       } else {
@@ -537,28 +547,20 @@ export async function observeEffectiveDependencies(options) {
   const observations = await Promise.all(
     [...entries.values()].map(async (entry) => {
       const kinds = [...entry.kinds];
-      const hasNonExistence = kinds.some((kind) => kind !== 'existence');
       let observed;
       if (entry.auto) {
-        const extraKinds = kinds.filter((kind) => kind !== 'existence');
-        observed = await observePath(
+        observed = await observePathWithContext(
           entry.absPath,
           'auto',
-          obsCache,
-          hashPool,
-          metrics,
-          extraKinds,
+          kinds,
+          observation,
         );
       } else {
-        const requestedKinds = hasNonExistence
-          ? kinds.filter((kind) => kind !== 'existence')
-          : kinds;
-        observed = await observePath(
+        observed = await observePathWithContext(
           entry.absPath,
-          requestedKinds,
-          obsCache,
-          hashPool,
-          metrics,
+          kinds,
+          [],
+          observation,
         );
       }
       if (observed.state !== 'observed') {
@@ -600,42 +602,51 @@ export async function observeEffectiveDependencies(options) {
 export async function validateRecordDependencies(
   record,
   repository,
-  obsCache,
+  obsCacheOrContext,
   hashPool,
   metrics,
 ) {
+  const observation = asObservationContext(obsCacheOrContext, hashPool, metrics);
   const checks = await Promise.all(
     record.dependencies.map(async (dependency) => {
-      let absPath;
       try {
-        absPath = repository.fromStorage(dependency.path);
+        let absPath;
+        try {
+          absPath = repository.fromStorage(dependency.path);
+        } catch (error) {
+          return {
+            match: false,
+            path: dependency.path,
+            reason: `unresolvable:${error.message}`,
+          };
+        }
+
+        const kinds = Object.keys(dependency.facets);
+        const observed = await observePathWithContext(absPath, kinds, [], observation);
+        if (observed.state !== 'observed') {
+          return {
+            match: false,
+            path: dependency.path,
+            reason: observed.state,
+          };
+        }
+
+        for (const kind of kinds) {
+          if (
+            !Object.hasOwn(observed.facets, kind) ||
+            !isDeepStrictEqual(observed.facets[kind], dependency.facets[kind])
+          ) {
+            return { match: false, path: dependency.path, reason: kind };
+          }
+        }
+        return { match: true, path: dependency.path };
       } catch (error) {
         return {
           match: false,
           path: dependency.path,
-          reason: `unresolvable:${error.message}`,
+          reason: `unreadable:${error?.message ?? String(error)}`,
         };
       }
-
-      const kinds = Object.keys(dependency.facets);
-      const observed = await observePath(absPath, kinds, obsCache, hashPool, metrics);
-      if (observed.state !== 'observed') {
-        return {
-          match: false,
-          path: dependency.path,
-          reason: observed.state,
-        };
-      }
-
-      for (const kind of kinds) {
-        if (
-          !Object.hasOwn(observed.facets, kind) ||
-          !isDeepStrictEqual(observed.facets[kind], dependency.facets[kind])
-        ) {
-          return { match: false, path: dependency.path, reason: kind };
-        }
-      }
-      return { match: true, path: dependency.path };
     }),
   );
 

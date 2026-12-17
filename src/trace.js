@@ -728,8 +728,7 @@ function handleOpen(record, parsed, proc, state, dirfdArg, pathArg, flagsArg) {
   if (!flags.directory && !flags.pathOnly && (flags.accessMode === 0 || flags.accessMode === 2)) {
     addObservation(state, rawPath, 'content');
   }
-  const createsOrTruncates =
-    flags.trunc || flags.tmpfile || (flags.create && flags.accessMode === 1);
+  const createsOrTruncates = flags.trunc || flags.tmpfile || flags.create;
   if (createsOrTruncates) {
     addOutput(state, rawPath, {
       parent: flags.create || flags.tmpfile,
@@ -864,6 +863,64 @@ function handleRename(record, oldPath, newPath, state) {
   }
 }
 
+const PROBE_SYSCALL_SPECS = new Map([
+  ['stat', { pathArg: 0, follow: true }],
+  ['lstat', { pathArg: 0, follow: false }],
+  ['newfstatat', { dirfdArg: 0, pathArg: 1, flagsArg: 3, follow: true }],
+  ['statx', { dirfdArg: 0, pathArg: 1, flagsArg: 2, follow: true }],
+  ['access', { pathArg: 0, follow: true }],
+  ['faccessat', { dirfdArg: 0, pathArg: 1, flagsArg: 3, follow: true }],
+  ['faccessat2', { dirfdArg: 0, pathArg: 1, flagsArg: 3, follow: true }],
+  ['readlink', { pathArg: 0, follow: false }],
+  ['readlinkat', { dirfdArg: 0, pathArg: 1, follow: false }],
+]);
+
+const PATH_MUTATION_SYSCALL_SPECS = new Map([
+  ['unlink', { pathArg: 0, parent: true }],
+  ['rmdir', { pathArg: 0, parent: true }],
+  ['mkdir', { pathArg: 0, parent: true }],
+  ['mknod', { pathArg: 0, parent: true }],
+  ['unlinkat', { dirfdArg: 0, pathArg: 1, parent: true }],
+  ['mkdirat', { dirfdArg: 0, pathArg: 1, parent: true }],
+  ['mknodat', { dirfdArg: 0, pathArg: 1, parent: true }],
+  ['truncate', { pathArg: 0 }],
+  ['truncate64', { pathArg: 0 }],
+  ['chmod', { pathArg: 0 }],
+  ['chown', { pathArg: 0 }],
+  ['lchown', { pathArg: 0 }],
+  ['utime', { pathArg: 0 }],
+  ['utimes', { pathArg: 0 }],
+  ['fchmodat', { dirfdArg: 0, pathArg: 1, flagsArg: 3, emptyUsesFd: true }],
+  ['fchmodat2', { dirfdArg: 0, pathArg: 1, flagsArg: 3, emptyUsesFd: true }],
+  ['fchownat', { dirfdArg: 0, pathArg: 1, flagsArg: 4, emptyUsesFd: true }],
+]);
+
+const EXEC_SYSCALL_SPECS = new Map([
+  ['execve', { pathArg: 0 }],
+  ['execveat', { dirfdArg: 0, pathArg: 1, flagsArg: 4, emptyUsesFd: true }],
+]);
+
+const SYMLINK_SYSCALL_SPECS = new Map([
+  ['symlink', { pathArg: 1 }],
+  ['symlinkat', { dirfdArg: 1, pathArg: 2 }],
+]);
+
+function resolveSyscallPath(proc, state, args, result, spec, ignoreErrors = ['EBADF', 'EFAULT']) {
+  try {
+    return resolvePath(
+      proc,
+      state,
+      spec.dirfdArg === undefined ? undefined : args[spec.dirfdArg],
+      args[spec.pathArg],
+      spec.flagsArg === undefined ? '' : args[spec.flagsArg] ?? '',
+      { emptyUsesFd: Boolean(spec.emptyUsesFd) },
+    );
+  } catch (error) {
+    if (!result.success && ignoreErrors.includes(result.error)) return null;
+    throw error;
+  }
+}
+
 function processRecord(rawRecord, state) {
   const named = parseCompletedRecord(rawRecord.text);
   const name = named.name;
@@ -880,6 +937,21 @@ function processRecord(rawRecord, state) {
 
   const proc = getProc(rawRecord.pid, state);
   const result = parseResult(record.result);
+
+  const probeSpec = PROBE_SYSCALL_SPECS.get(name);
+  if (probeSpec) {
+    handleProbeSyscall(record, args, proc, state, probeSpec);
+    return;
+  }
+  const mutationSpec = PATH_MUTATION_SYSCALL_SPECS.get(name);
+  if (mutationSpec) {
+    const rawPath = resolveSyscallPath(proc, state, args, result, mutationSpec);
+    if (rawPath === null) return;
+    handlePathMutation(record, rawPath, state, {
+      parent: Boolean(mutationSpec.parent),
+    });
+    return;
+  }
 
   switch (name) {
     case 'open':
@@ -1029,23 +1101,17 @@ function processRecord(rawRecord, state) {
       }
       return;
     }
-    case 'stat':
-    case 'lstat': {
-      handleProbeSyscall(record, args, proc, state, {
-        pathArg: 0,
-        follow: name !== 'lstat',
-      });
-      return;
-    }
     case 'statfs':
     case 'statfs64': {
-      let rawPath;
-      try {
-        rawPath = resolvePath(proc, state, undefined, args[0], '');
-      } catch (error) {
-        if (!result.success && result.error === 'EFAULT') return;
-        throw error;
-      }
+      const rawPath = resolveSyscallPath(
+        proc,
+        state,
+        args,
+        result,
+        { pathArg: 0 },
+        ['EFAULT'],
+      );
+      if (rawPath === null) return;
       if (result.success) {
         throw new TraceParseError(`unmodeled filesystem metadata syscall ${name}`);
       }
@@ -1068,72 +1134,11 @@ function processRecord(rawRecord, state) {
       }
       return;
     }
-    case 'newfstatat': {
-      handleProbeSyscall(record, args, proc, state, {
-        dirfdArg: 0,
-        pathArg: 1,
-        flagsArg: 3,
-        follow: true,
-      });
-      return;
-    }
-    case 'statx': {
-      handleProbeSyscall(record, args, proc, state, {
-        dirfdArg: 0,
-        pathArg: 1,
-        flagsArg: 2,
-        follow: true,
-      });
-      return;
-    }
-    case 'access':
-    case 'faccessat':
-    case 'faccessat2': {
-      if (name === 'access') {
-        handleProbeSyscall(record, args, proc, state, { pathArg: 0, follow: true });
-      } else {
-        handleProbeSyscall(record, args, proc, state, {
-          dirfdArg: 0,
-          pathArg: 1,
-          flagsArg: 3,
-          follow: true,
-        });
-      }
-      return;
-    }
-    case 'readlink':
-    case 'readlinkat': {
-      if (name === 'readlink') {
-        handleProbeSyscall(record, args, proc, state, {
-          pathArg: 0,
-          follow: false,
-        });
-      } else {
-        handleProbeSyscall(record, args, proc, state, {
-          dirfdArg: 0,
-          pathArg: 1,
-          follow: false,
-        });
-      }
-      return;
-    }
     case 'execve':
     case 'execveat': {
-      let rawPath;
-      try {
-        rawPath =
-          name === 'execve'
-            ? resolvePath(proc, state, undefined, args[0], '')
-            : resolvePath(proc, state, args[0], args[1], args[4] ?? '', {
-                emptyUsesFd: true,
-              });
-      } catch (error) {
-        if (!result.success && (result.error === 'ENOENT' || result.error === 'ENOTDIR')) {
-          return;
-        }
-        if (!result.success && (result.error === 'EBADF' || result.error === 'EFAULT')) return;
-        throw error;
-      }
+      const execSpec = EXEC_SYSCALL_SPECS.get(name);
+      const rawPath = resolveSyscallPath(proc, state, args, result, execSpec);
+      if (rawPath === null) return;
       if (result.success) {
         addObservation(state, rawPath, 'content');
         for (const [fd, entry] of [...proc.files.fds.entries()]) {
@@ -1147,13 +1152,15 @@ function processRecord(rawRecord, state) {
       return;
     }
     case 'chdir': {
-      let rawPath;
-      try {
-        rawPath = resolvePath(proc, state, undefined, args[0], '');
-      } catch (error) {
-        if (!result.success && result.error === 'EFAULT') return;
-        throw error;
-      }
+      const rawPath = resolveSyscallPath(
+        proc,
+        state,
+        args,
+        result,
+        { pathArg: 0 },
+        ['EFAULT'],
+      );
+      if (rawPath === null) return;
       if (result.success) {
         proc.fs.cwd = rawPath;
       } else {
@@ -1189,97 +1196,65 @@ function processRecord(rawRecord, state) {
       }
       return;
     }
-    case 'unlink':
-    case 'rmdir':
-    case 'mkdir':
-    case 'mknod': {
-      let rawPath;
-      try {
-        rawPath = resolvePath(proc, state, undefined, args[0], '');
-      } catch (error) {
-        if (!result.success && (result.error === 'EFAULT' || result.error === 'EBADF')) return;
-        throw error;
-      }
-      handlePathMutation(record, rawPath, state, { parent: true });
-      return;
-    }
-    case 'truncate':
-    case 'truncate64':
-    case 'chmod':
-    case 'chown':
-    case 'lchown':
-    case 'utime':
-    case 'utimes': {
-      let rawPath;
-      try {
-        rawPath = resolvePath(proc, state, undefined, args[0], '');
-      } catch (error) {
-        if (!result.success && (result.error === 'EFAULT' || result.error === 'EBADF')) return;
-        throw error;
-      }
-      handlePathMutation(record, rawPath, state);
-      return;
-    }
-    case 'unlinkat':
-    case 'mkdirat':
-    case 'mknodat': {
-      let rawPath;
-      try {
-        rawPath = resolvePath(proc, state, args[0], args[1], '');
-      } catch (error) {
-        if (!result.success && (result.error === 'EFAULT' || result.error === 'EBADF')) return;
-        throw error;
-      }
-      handlePathMutation(record, rawPath, state, { parent: true });
-      return;
-    }
     case 'rename': {
-      let oldPath;
-      let newPath;
-      try {
-        oldPath = resolvePath(proc, state, undefined, args[0], '');
-        newPath = resolvePath(proc, state, undefined, args[1], '');
-      } catch (error) {
-        if (!result.success && (result.error === 'EFAULT' || result.error === 'EBADF')) return;
-        throw error;
-      }
+      const oldPath = resolveSyscallPath(
+        proc,
+        state,
+        args,
+        result,
+        { pathArg: 0 },
+      );
+      if (oldPath === null) return;
+      const newPath = resolveSyscallPath(
+        proc,
+        state,
+        args,
+        result,
+        { pathArg: 1 },
+      );
+      if (newPath === null) return;
       handleRename(record, oldPath, newPath, state);
       return;
     }
     case 'renameat':
     case 'renameat2': {
-      let oldPath;
-      let newPath;
-      try {
-        oldPath = resolvePath(proc, state, args[0], args[1], '');
-        newPath = resolvePath(proc, state, args[2], args[3], '');
-      } catch (error) {
-        if (!result.success && (result.error === 'EFAULT' || result.error === 'EBADF')) return;
-        throw error;
-      }
+      const oldPath = resolveSyscallPath(
+        proc,
+        state,
+        args,
+        result,
+        { dirfdArg: 0, pathArg: 1 },
+      );
+      if (oldPath === null) return;
+      const newPath = resolveSyscallPath(
+        proc,
+        state,
+        args,
+        result,
+        { dirfdArg: 2, pathArg: 3 },
+      );
+      if (newPath === null) return;
       handleRename(record, oldPath, newPath, state);
       return;
     }
     case 'link':
     case 'linkat': {
-      let oldPath;
-      let newPath;
-      let flagsToken = '';
-      try {
-        if (name === 'link') {
-          oldPath = resolvePath(proc, state, undefined, args[0], '');
-          newPath = resolvePath(proc, state, undefined, args[1], '');
-        } else {
-          flagsToken = args[4] ?? '';
-          oldPath = resolvePath(proc, state, args[0], args[1], flagsToken, {
-            emptyUsesFd: true,
-          });
-          newPath = resolvePath(proc, state, args[2], args[3], '');
-        }
-      } catch (error) {
-        if (!result.success && (result.error === 'EFAULT' || result.error === 'EBADF')) return;
-        throw error;
-      }
+      const isLinkat = name === 'linkat';
+      const linkSpec = isLinkat
+        ? { dirfdArg: 0, pathArg: 1, flagsArg: 4, emptyUsesFd: true }
+        : { pathArg: 0 };
+      const oldPath = resolveSyscallPath(proc, state, args, result, linkSpec);
+      if (oldPath === null) return;
+      const newPath = resolveSyscallPath(
+        proc,
+        state,
+        args,
+        result,
+        isLinkat
+          ? { dirfdArg: 2, pathArg: 3 }
+          : { pathArg: 1 },
+      );
+      if (newPath === null) return;
       if (result.success) {
         addOutput(state, newPath, { parent: true });
       } else {
@@ -1290,16 +1265,14 @@ function processRecord(rawRecord, state) {
     }
     case 'symlink':
     case 'symlinkat': {
-      let newPath;
-      try {
-        newPath =
-          name === 'symlink'
-            ? resolvePath(proc, state, undefined, args[1], '')
-            : resolvePath(proc, state, args[1], args[2], '');
-      } catch (error) {
-        if (!result.success && (result.error === 'EFAULT' || result.error === 'EBADF')) return;
-        throw error;
-      }
+      const newPath = resolveSyscallPath(
+        proc,
+        state,
+        args,
+        result,
+        SYMLINK_SYSCALL_SPECS.get(name),
+      );
+      if (newPath === null) return;
       handlePathMutation(record, newPath, state, { parent: true });
       return;
     }
@@ -1311,22 +1284,6 @@ function processRecord(rawRecord, state) {
     case 'fallocate':
       handleFdMutation(record, args, proc, state);
       return;
-    case 'fchmodat':
-    case 'fchmodat2':
-    case 'fchownat': {
-      let rawPath;
-      const flagsArg = name === 'fchownat' ? 4 : 3;
-      try {
-        rawPath = resolvePath(proc, state, args[0], args[1], args[flagsArg] ?? '', {
-          emptyUsesFd: true,
-        });
-      } catch (error) {
-        if (!result.success && (result.error === 'EFAULT' || result.error === 'EBADF')) return;
-        throw error;
-      }
-      handlePathMutation(record, rawPath, state);
-      return;
-    }
     case 'utimensat':
     case 'futimesat': {
       let rawPath;
@@ -1560,18 +1517,15 @@ export function parseTraceText(text, options = {}) {
 
   const observations = [];
   for (const [rawPath, entry] of state.observations) {
-    const hasSuccessfulObservation =
-      entry.content || entry.metadataFollow || entry.metadataNoFollow || entry.directory;
-    if (hasSuccessfulObservation) {
-      if (entry.content) observations.push({ path: rawPath, kind: 'content' });
-      if (entry.metadataFollow) {
-        observations.push({ path: rawPath, kind: 'metadata', follow: true });
-      }
-      if (entry.metadataNoFollow) {
-        observations.push({ path: rawPath, kind: 'metadata', follow: false });
-      }
-      if (entry.directory) observations.push({ path: rawPath, kind: 'directory' });
-    } else if (entry.existence) {
+    if (entry.content) observations.push({ path: rawPath, kind: 'content' });
+    if (entry.metadataFollow) {
+      observations.push({ path: rawPath, kind: 'metadata', follow: true });
+    }
+    if (entry.metadataNoFollow) {
+      observations.push({ path: rawPath, kind: 'metadata', follow: false });
+    }
+    if (entry.directory) observations.push({ path: rawPath, kind: 'directory' });
+    if (entry.existence) {
       observations.push({ path: rawPath, kind: 'existence' });
     }
   }
