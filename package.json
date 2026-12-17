@@ -1,0 +1,20 @@
+{
+  "name": "anchor",
+  "version": "0.1.0",
+  "description": "Language-agnostic, runtime-observed test dependency selection.",
+  "type": "module",
+  "bin": {
+    "anchor": "src/cli.js"
+  },
+  "files": [
+    "src/",
+    "cmake/",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "./tests/run.sh"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

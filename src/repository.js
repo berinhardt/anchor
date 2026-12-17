@@ -1,0 +1,253 @@
+import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+export function sha256Hex(data) {
+  return crypto.createHash('sha256').update(data).digest('hex');
+}
+
+export function toPosix(filePath) {
+  return filePath.split(path.sep).join('/');
+}
+
+export function isInside(absPath, root) {
+  const relative = path.relative(root, absPath);
+  return (
+    relative === '' ||
+    (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
+  );
+}
+
+function isMissingLike(error) {
+  return error?.code === 'ENOENT' || error?.code === 'ENOTDIR';
+}
+
+function canonicalPathInternal(inputPath, seenLinks) {
+  const absolute = path.resolve(inputPath);
+  const suffix = [];
+  let current = absolute;
+
+  while (true) {
+    try {
+      const real = fs.realpathSync(current);
+      return path.resolve(real, ...suffix.slice().reverse());
+    } catch (error) {
+      if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') {
+        if (error.code === 'ENOENT') {
+          try {
+            const stat = fs.lstatSync(current);
+            if (stat.isSymbolicLink()) {
+              const linkKey = `${current}`;
+              if (seenLinks.has(linkKey)) {
+                throw new Error(`canonical path symlink loop: ${absolute}`);
+              }
+              const nextSeen = new Set(seenLinks);
+              nextSeen.add(linkKey);
+              const target = fs.readlinkSync(current);
+              const resolvedTarget = path.resolve(path.dirname(current), target);
+              const canonicalTarget = canonicalPathInternal(resolvedTarget, nextSeen);
+              return path.resolve(canonicalTarget, ...suffix.slice().reverse());
+            }
+          } catch (lstatError) {
+            if (lstatError?.message?.startsWith('canonical path symlink loop')) throw lstatError;
+          }
+        }
+        const parent = path.dirname(current);
+        if (parent === current) {
+          return path.resolve(current, ...suffix.slice().reverse());
+        }
+        suffix.push(path.basename(current));
+        current = parent;
+        continue;
+      }
+      if (error?.code === 'ELOOP') {
+        throw new Error(`canonical path symlink loop: ${absolute}`);
+      }
+      throw error;
+    }
+  }
+}
+
+export function canonicalPath(inputPath, baseDir = process.cwd()) {
+  const resolved = path.isAbsolute(inputPath)
+    ? inputPath
+    : path.resolve(baseDir, inputPath);
+  return canonicalPathInternal(resolved, new Set());
+}
+
+function isBoundaryBefore(command, index) {
+  if (index === 0) return true;
+  const previous = command[index - 1];
+  if (previous === '/') return false;
+  return !/[A-Za-z0-9._-]/.test(previous);
+}
+
+function isBoundaryAfter(command, index) {
+  if (index >= command.length) return true;
+  const next = command[index];
+  if (next === '/') return true;
+  return !/[A-Za-z0-9._-]/.test(next);
+}
+
+function replaceRootPrefixes(command, roots) {
+  if (roots.length === 0) return command;
+  let output = '';
+  let position = 0;
+  while (position < command.length) {
+    let bestIndex = -1;
+    let bestRoot = '';
+    for (const root of roots) {
+      let searchFrom = position;
+      while (searchFrom <= command.length) {
+        const index = command.indexOf(root, searchFrom);
+        if (index === -1) break;
+        if (
+          isBoundaryBefore(command, index) &&
+          isBoundaryAfter(command, index + root.length)
+        ) {
+          if (bestIndex === -1 || index < bestIndex) {
+            bestIndex = index;
+            bestRoot = root;
+          }
+          break;
+        }
+        searchFrom = index + 1;
+      }
+    }
+    if (bestIndex === -1) {
+      output += command.slice(position);
+      break;
+    }
+    output += command.slice(position, bestIndex);
+    output += '<repo>';
+    position = bestIndex + bestRoot.length;
+  }
+  return output;
+}
+
+function gitRawOutput(manifestDir, args) {
+  try {
+    return execFileSync('git', ['-C', manifestDir, ...args], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+  } catch {
+    return null;
+  }
+}
+
+function gitOutput(manifestDir, args) {
+  const text = gitRawOutput(manifestDir, args);
+  return text ? text : null;
+}
+
+function computeLogicalRoot(manifestDir, topLevel, prefixText) {
+  if (typeof prefixText !== 'string') return path.resolve(topLevel);
+  const relativePrefix = prefixText
+    .split('/')
+    .filter((part) => part.length > 0)
+    .join(path.sep);
+  if (relativePrefix === '') return path.resolve(manifestDir);
+  const absoluteManifestDir = path.resolve(manifestDir);
+  const expectedSuffix = `${path.sep}${relativePrefix}`;
+  if (absoluteManifestDir.endsWith(expectedSuffix)) {
+    return absoluteManifestDir.slice(0, -expectedSuffix.length) || path.sep;
+  }
+  return path.resolve(topLevel);
+}
+
+export function createRepositoryContext(manifestPath, options = {}) {
+  const cwd = options.cwd ?? process.cwd();
+  const homeDir = options.home ?? process.env.HOME ?? os.homedir();
+  const absoluteManifestPath = path.resolve(cwd, manifestPath);
+  const manifestDir = path.dirname(absoluteManifestPath);
+  const canonicalManifestDir = canonicalPath(manifestDir);
+  const canonicalManifestPath = canonicalPath(absoluteManifestPath, cwd);
+
+  let inGit = false;
+  let logicalRoot = null;
+  let physicalRoot = null;
+  let commonDir = null;
+
+  const topLevel = gitOutput(manifestDir, ['rev-parse', '--show-toplevel']);
+  if (topLevel) {
+    const prefixText = gitRawOutput(manifestDir, ['rev-parse', '--show-prefix']);
+    logicalRoot = computeLogicalRoot(manifestDir, topLevel, prefixText);
+    physicalRoot = canonicalPath(logicalRoot);
+    const common = gitOutput(manifestDir, [
+      'rev-parse',
+      '--path-format=absolute',
+      '--git-common-dir',
+    ]);
+    if (common) {
+      commonDir = canonicalPath(common);
+      inGit = true;
+    }
+  }
+
+  if (!inGit) {
+    logicalRoot = null;
+    physicalRoot = null;
+    commonDir = null;
+  }
+
+  const repoIdentity = sha256Hex(inGit ? commonDir : canonicalManifestDir);
+
+  const context = {
+    manifestPath: absoluteManifestPath,
+    manifestDir,
+    canonicalManifestPath,
+    canonicalManifestDir,
+    logicalRoot,
+    physicalRoot,
+    commonDir,
+    inGit,
+    homeDir,
+    repoIdentity,
+    cacheRoot: path.join(homeDir, '.cache', 'anchor', repoIdentity),
+
+    canonicalize(inputPath) {
+      return canonicalPath(inputPath, manifestDir);
+    },
+
+    toStorage(absPath) {
+      const base = physicalRoot ?? canonicalManifestDir;
+      const canonical = canonicalPath(
+        path.isAbsolute(absPath) ? absPath : path.resolve(base, absPath),
+        base,
+      );
+      if (inGit && isInside(canonical, physicalRoot)) {
+        const relative = path.relative(physicalRoot, canonical);
+        return relative === '' ? '.' : toPosix(relative);
+      }
+      return canonical;
+    },
+
+    fromStorage(storage) {
+      if (path.isAbsolute(storage)) {
+        return canonicalPath(storage);
+      }
+      const base = physicalRoot ?? canonicalManifestDir;
+      return canonicalPath(path.resolve(base, storage), base);
+    },
+
+    get manifestStorageForm() {
+      if (inGit && isInside(canonicalManifestPath, physicalRoot)) {
+        const relative = path.relative(physicalRoot, canonicalManifestPath);
+        return relative === '' ? '.' : toPosix(relative);
+      }
+      return canonicalManifestPath;
+    },
+
+    portableCommandIdentity(command) {
+      if (!inGit) return command;
+      const roots = [...new Set([logicalRoot, physicalRoot].filter(Boolean))]
+        .sort((a, b) => b.length - a.length);
+      return replaceRootPrefixes(command, roots);
+    },
+  };
+
+  return context;
+}
