@@ -4,7 +4,9 @@
 // Joins:
 //   1. CMake File API codemodel-v2 (targets, artifacts, sources, dependencies)
 //   2. ctest --show-only=json-v1 (enabled tests, argv, working directory, env)
-//   3. Ninja compiler depfiles via `ninja -t deps` (source + header closure)
+//   3. Compiler depfiles: Ninja via `ninja -t deps`, Unix Makefiles via
+//      compiler-produced `.o.d` files tied to compile_commands.json outputs
+//      (source + header closure)
 //   4. Generated per-target toolchain/build fingerprint files
 //
 // Fails loudly on unsupported generators/properties, missing commands,
@@ -24,7 +26,11 @@ import {
   toPosix,
 } from '../src/repository.js';
 
-const SUPPORTED_GENERATORS = new Set(['Ninja', 'Ninja Multi-Config']);
+const SUPPORTED_GENERATORS = new Set([
+  'Ninja',
+  'Ninja Multi-Config',
+  'Unix Makefiles',
+]);
 
 const UNSUPPORTED_TEST_PROPERTIES = [
   'WILL_FAIL',
@@ -424,12 +430,17 @@ async function extractManifest(rawArgs) {
   if (!SUPPORTED_GENERATORS.has(generator)) {
     fail(
       `unsupported CMake generator ${JSON.stringify(generator)}; ` +
-        'Anchor manifest extraction supports Ninja generators only ' +
-        '(Unix Makefiles extraction is not supported by this extractor)',
+        'Anchor manifest extraction supports Ninja, Ninja Multi-Config, and ' +
+        'Unix Makefiles',
     );
   }
-  if (!fs.existsSync(path.join(buildDir, 'build.ninja'))) {
-    fail('build.ninja is missing; configure and build the test targets first');
+  const ninjaGenerator = generator.startsWith('Ninja');
+  if (ninjaGenerator) {
+    if (!fs.existsSync(path.join(buildDir, 'build.ninja'))) {
+      fail('build.ninja is missing; configure and build the test targets first');
+    }
+  } else if (!fs.existsSync(path.join(buildDir, 'Makefile'))) {
+    fail('Makefile is missing; configure and build the test targets first');
   }
 
   const compileCommandsPath = path.join(buildDir, 'compile_commands.json');
@@ -632,7 +643,9 @@ async function extractManifest(rawArgs) {
     fail(`ctest JSON output is invalid: ${error.message}`);
   }
 
-  const ninjaCommand = resolveExecutable(cache.get('CMAKE_MAKE_PROGRAM')) ?? 'ninja';
+  const ninjaCommand = ninjaGenerator
+    ? (resolveExecutable(cache.get('CMAKE_MAKE_PROGRAM')) ?? 'ninja')
+    : null;
   const toolCache = new Map();
   const closureCache = new Map();
   const fingerprintOutputs = new Map();
@@ -837,6 +850,237 @@ async function extractManifest(rawArgs) {
     return deps;
   }
 
+  function foldMakefileLineContinuations(text) {
+    const lines = [];
+    let current = '';
+    for (let index = 0; index < text.length; index += 1) {
+      const char = text[index];
+      if (char === '\\') {
+        if (text[index + 1] === '\n') {
+          current += ' ';
+          index += 1;
+          continue;
+        }
+        if (text[index + 1] === '\r' && text[index + 2] === '\n') {
+          current += ' ';
+          index += 2;
+          continue;
+        }
+        current += char;
+        if (index + 1 < text.length) {
+          current += text[index + 1];
+          index += 1;
+        }
+        continue;
+      }
+      if (char === '\n') {
+        lines.push(current);
+        current = '';
+        continue;
+      }
+      current += char;
+    }
+    if (current.length > 0) lines.push(current);
+    return lines;
+  }
+
+  function tokenizeMakefileLine(line) {
+    const tokens = [];
+    let current = '';
+    let hasCurrent = false;
+    const pushCurrent = () => {
+      if (!hasCurrent) return;
+      tokens.push(current);
+      current = '';
+      hasCurrent = false;
+    };
+    for (let index = 0; index < line.length; index += 1) {
+      const char = line[index];
+      if (char === '\\') {
+        if (index + 1 >= line.length) {
+          current += '\\';
+          hasCurrent = true;
+          continue;
+        }
+        current += line[index + 1];
+        hasCurrent = true;
+        index += 1;
+        continue;
+      }
+      if (char === '$' && line[index + 1] === '$') {
+        current += '$';
+        hasCurrent = true;
+        index += 1;
+        continue;
+      }
+      if (char === '#') break;
+      if (char === ':') {
+        pushCurrent();
+        tokens.push(':');
+        continue;
+      }
+      if (/\s/.test(char)) {
+        pushCurrent();
+        continue;
+      }
+      current += char;
+      hasCurrent = true;
+    }
+    pushCurrent();
+    return tokens;
+  }
+
+  function makefileDepsForObject(objectAbs, targetName, compileDirectoryAbs) {
+    const objectRel = toPosix(path.relative(buildDir, objectAbs));
+    let objectStat;
+    try {
+      objectStat = fs.statSync(objectAbs, { bigint: true });
+    } catch (error) {
+      fail(
+        `object file ${objectRel} for target "${targetName}" is missing ` +
+          `(${error.code ?? error.message}); build the test targets before ` +
+          'running the Anchor manifest target',
+      );
+    }
+    if (!objectStat.isFile()) {
+      fail(`object output ${objectRel} for target "${targetName}" is not a regular file`);
+    }
+
+    const depfileAbs = `${objectAbs}.d`;
+    const depfileRel = toPosix(path.relative(buildDir, depfileAbs));
+    let depfileStat;
+    try {
+      depfileStat = fs.statSync(depfileAbs, { bigint: true });
+    } catch (error) {
+      if (error.code === 'ENOENT') {
+        fail(
+          `missing Unix Makefiles depfile ${depfileRel} for target ` +
+            `"${targetName}" (object ${objectRel}); build the test targets ` +
+            'before running the Anchor manifest target',
+        );
+      }
+      fail(
+        `cannot read Unix Makefiles depfile ${depfileRel} for object ` +
+          `${objectRel}: ${error.code ?? error.message}`,
+      );
+    }
+    if (!depfileStat.isFile()) {
+      fail(
+        `Unix Makefiles depfile ${depfileRel} for object ${objectRel} is not ` +
+          'a regular file',
+      );
+    }
+    let content;
+    try {
+      content = fs.readFileSync(depfileAbs, 'utf8');
+    } catch (error) {
+      fail(
+        `cannot read Unix Makefiles depfile ${depfileRel} for object ` +
+          `${objectRel}: ${error.code ?? error.message}`,
+      );
+    }
+
+    const rules = [];
+    for (const line of foldMakefileLineContinuations(content)) {
+      if (line.trim() === '') continue;
+      const tokens = tokenizeMakefileLine(line);
+      if (tokens.length === 0) continue;
+      const colonIndex = tokens.indexOf(':');
+      if (colonIndex <= 0) {
+        fail(
+          `malformed Unix Makefiles depfile ${depfileRel} for object ${objectRel}: ` +
+            'expected "target: dependencies"',
+        );
+      }
+      if (tokens.indexOf(':', colonIndex + 1) !== -1) {
+        fail(
+          `malformed Unix Makefiles depfile ${depfileRel} for object ${objectRel}: ` +
+            'unexpected ":" in dependency list',
+        );
+      }
+      const targets = tokens.slice(0, colonIndex);
+      const prerequisites = tokens.slice(colonIndex + 1);
+      rules.push({ targets, prerequisites });
+    }
+    if (rules.length === 0) {
+      fail(
+        `malformed Unix Makefiles depfile ${depfileRel} for object ${objectRel}: ` +
+          'depfile is empty',
+      );
+    }
+
+    const canonicalObject = canonicalForCompare(objectAbs);
+    const prerequisiteTokens = [];
+    let matchedRule = false;
+    for (const rule of rules) {
+      let targetMatches = false;
+      for (const target of rule.targets) {
+        const targetAbs = path.isAbsolute(target)
+          ? target
+          : path.resolve(compileDirectoryAbs ?? buildDir, target);
+        if (canonicalForCompare(targetAbs) === canonicalObject) {
+          targetMatches = true;
+          break;
+        }
+      }
+      if (!targetMatches) continue;
+      matchedRule = true;
+      prerequisiteTokens.push(...rule.prerequisites);
+    }
+    if (!matchedRule) {
+      fail(
+        `stale or mismatched Unix Makefiles depfile ${depfileRel} for object ` +
+          `${objectRel}: rule target does not match compile_commands.json output; ` +
+          'rebuild the test targets before generating the Anchor manifest',
+      );
+    }
+    if (prerequisiteTokens.length === 0) {
+      fail(`Unix Makefiles depfile ${depfileRel} for ${objectRel} lists no compiler inputs`);
+    }
+
+    const deps = [];
+    const seen = new Set();
+    for (const rawDep of prerequisiteTokens) {
+      if (rawDep === '') continue;
+      const rawAbs = path.isAbsolute(rawDep)
+        ? rawDep
+        : path.resolve(compileDirectoryAbs ?? buildDir, rawDep);
+      const depAbs = canonicalForCompare(rawAbs);
+      let depStat;
+      try {
+        depStat = fs.statSync(depAbs, { bigint: true });
+      } catch (error) {
+        fail(
+          `Unix Makefiles depfile for ${objectRel} references missing ` +
+            `dependency ${rawDep} (${error.code ?? error.message}); rebuild ` +
+            'the test targets',
+        );
+      }
+      if (depStat.mtimeNs > objectStat.mtimeNs) {
+        fail(
+          `stale Unix Makefiles depfile for ${objectRel}: dependency ${rawDep} ` +
+            'is newer than the object file; rebuild the test targets before ' +
+            'generating the Anchor manifest',
+        );
+      }
+      if (depStat.mtimeNs > depfileStat.mtimeNs) {
+        fail(
+          `stale Unix Makefiles depfile for ${objectRel}: dependency ${rawDep} ` +
+            'is newer than the depfile; rebuild the test targets before ' +
+            'generating the Anchor manifest',
+        );
+      }
+      if (!seen.has(depAbs)) {
+        seen.add(depAbs);
+        deps.push({ raw: rawDep, abs: depAbs });
+      }
+    }
+    if (deps.length === 0) {
+      fail(`Unix Makefiles depfile for ${objectRel} lists no compiler inputs`);
+    }
+    return deps;
+  }
+
   function computeClosure(target) {
     const cacheKey = target.id ?? target.name;
     if (closureCache.has(cacheKey)) return closureCache.get(cacheKey);
@@ -890,7 +1134,13 @@ async function extractManifest(rawArgs) {
     const objectsSeen = new Set();
     const sourceByObject = new Map();
     for (const compiled of compiledEntries) {
-      const deps = ninjaDepsForObject(compiled.entry.outputAbs, compiled.target.name);
+      const deps = ninjaGenerator
+        ? ninjaDepsForObject(compiled.entry.outputAbs, compiled.target.name)
+        : makefileDepsForObject(
+            compiled.entry.outputAbs,
+            compiled.target.name,
+            compiled.entry.directoryAbs,
+          );
       if (!objectsSeen.has(compiled.entry.outputAbs)) {
         objectsSeen.add(compiled.entry.outputAbs);
         sourceByObject.set(compiled.entry.outputAbs, compiled.sourceAbs);
@@ -906,7 +1156,8 @@ async function extractManifest(rawArgs) {
       }
       if (!dependencyAbs.has(compiled.sourceAbs)) {
         fail(
-          `Ninja depfile for ${toPosix(path.relative(buildDir, compiled.entry.outputAbs))} ` +
+          `${ninjaGenerator ? 'Ninja' : 'Unix Makefiles'} depfile for ` +
+            `${toPosix(path.relative(buildDir, compiled.entry.outputAbs))} ` +
             `does not include compiled source ${compiled.sourceAbs}`,
         );
       }
