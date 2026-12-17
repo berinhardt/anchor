@@ -9,6 +9,7 @@ import {
 } from './cache.js';
 import {
   ObservationCache,
+  ObservationContext,
   ObservationMetrics,
   observeEffectiveDependencies,
   validateRecordDependencies,
@@ -35,6 +36,53 @@ function mismatchSummary(mismatches) {
   const shown = mismatches.slice(0, 3).map((mismatch) => mismatch.path).join(', ');
   const more = mismatches.length > 3 ? `, +${mismatches.length - 3} more` : '';
   return `${shown}${more}`;
+}
+
+function outcomeFor(result) {
+  const isIndeterminate =
+    Boolean(result.error) || result.signal !== null || result.status === null;
+  const passed = !isIndeterminate && result.status === 0;
+  let statusText;
+  if (passed) {
+    statusText = 'PASS';
+  } else if (isIndeterminate) {
+    const reason = result.error
+      ? formatError(result.error)
+      : result.signal
+        ? `signal=${result.signal}`
+        : 'unknown status';
+    statusText = `FAIL(${reason})`;
+  } else {
+    statusText = `FAIL(exit=${result.status})`;
+  }
+  return { isIndeterminate, passed, statusText };
+}
+
+function writeRunHeader(writeOut, command, decision, replacementMapHash) {
+  writeOut(`RUN  ${command}`);
+  writeOut(
+    `       reason=${decision.reason} replacement-hash=${replacementMapHash.slice(0, 12)}`,
+  );
+}
+
+function writeRunOutput(writeOut, writeErr, result) {
+  for (const line of indentText(result.stdout, '       ')) writeOut(line);
+  for (const line of indentText(result.stderr, '       [stderr] ')) writeErr(line);
+}
+
+function writeRunStatus(
+  writeOut,
+  { statusText, durationMs, checkTimeMs, metrics },
+) {
+  const hashTimeMs = metrics ? metrics.hashTimeMs : 0;
+  const hashed = metrics ? metrics.hashed : 0;
+  const reused = metrics ? metrics.reused : 0;
+  const probed = metrics ? metrics.probed : 0;
+  writeOut(
+    `       ${statusText} duration=${formatMs(durationMs)}ms ` +
+      `check=${formatMs(checkTimeMs)}ms hash=${formatMs(hashTimeMs)}ms ` +
+      `hashed=${hashed} reused=${reused} probed=${probed}`,
+  );
 }
 
 export async function runManifest(options) {
@@ -73,11 +121,13 @@ export async function runManifest(options) {
     const commandIdentity = repository.portableCommandIdentity(command);
     const cacheFile = cacheRecordPath(repository, commandIdentity);
     const expected = { commandIdentity };
+    const metrics = new ObservationMetrics();
+    const observation = new ObservationContext(observationCache, hashPool, metrics);
 
     let record = null;
-    let cacheReadError = false;
     let cacheDisabled = false;
     let decision;
+    let checkTimeMs = 0;
 
     if (!traceAvailable) {
       cacheDisabled = true;
@@ -88,14 +138,10 @@ export async function runManifest(options) {
         warn(
           `cache read failed for ${cacheFile}: ${formatError(readResult.error)}; running uncached`,
         );
-        cacheReadError = true;
         cacheDisabled = true;
       } else if (readResult.status === 'ok') {
         record = readResult.record;
       }
-
-      const metrics = new ObservationMetrics();
-      let checkTimeMs = 0;
 
       if (cacheDisabled) {
         decision = { action: 'run', reason: 'cache-read-error' };
@@ -108,35 +154,47 @@ export async function runManifest(options) {
           (dependency) => dependency.facets && dependency.facets.content,
         );
         let unconfirmedCount = 0;
+        let unresolvable = null;
         for (const dependency of contentDependencies) {
-          const absPath = repository.fromStorage(dependency.path);
+          let absPath;
+          try {
+            absPath = repository.fromStorage(dependency.path);
+          } catch (error) {
+            unresolvable = { path: dependency.path, error };
+            break;
+          }
           if (!observationCache.hasConfirmedContent(absPath)) {
             unconfirmedCount += 1;
           }
         }
-        const threshold = unconfirmedCount * hashTimeMs;
-        if (record.durationMs < threshold) {
+        if (unresolvable) {
           decision = {
             action: 'run',
-            reason: `too-fast(${record.durationMs.toFixed(3)}ms<${threshold.toFixed(3)}ms)`,
+            reason: `dependency-changed(${unresolvable.path}: unresolvable)`,
           };
         } else {
-          const checkStart = performance.now();
-          const validation = await validateRecordDependencies(
-            record,
-            repository,
-            observationCache,
-            hashPool,
-            metrics,
-          );
-          checkTimeMs += performance.now() - checkStart;
-          if (validation.allMatch) {
-            decision = { action: 'skip', reason: 'unchanged' };
-          } else {
+          const threshold = unconfirmedCount * hashTimeMs;
+          if (record.durationMs < threshold) {
             decision = {
               action: 'run',
-              reason: `dependency-changed(${mismatchSummary(validation.mismatches)})`,
+              reason: `too-fast(${record.durationMs.toFixed(3)}ms<${threshold.toFixed(3)}ms)`,
             };
+          } else {
+            const checkStart = performance.now();
+            const validation = await validateRecordDependencies(
+              record,
+              repository,
+              observation,
+            );
+            checkTimeMs += performance.now() - checkStart;
+            if (validation.allMatch) {
+              decision = { action: 'skip', reason: 'unchanged' };
+            } else {
+              decision = {
+                action: 'run',
+                reason: `dependency-changed(${mismatchSummary(validation.mismatches)})`,
+              };
+            }
           }
         }
       }
@@ -157,178 +215,130 @@ export async function runManifest(options) {
         );
         continue;
       }
+    }
 
-      runCount += 1;
-      writeOut(`RUN  ${command}`);
-      writeOut(
-        `       reason=${decision.reason} replacement-hash=${entry.replacementMapHash.slice(0, 12)}`,
-      );
+    runCount += 1;
+    writeRunHeader(writeOut, command, decision, entry.replacementMapHash);
 
-      const traced = executeTraced(command, { cwd: repository.manifestDir });
-      const durationMs = traced.durationMs;
-      for (const line of indentText(traced.stdout, '       ')) writeOut(line);
-      for (const line of indentText(traced.stderr, '       [stderr] ')) writeErr(line);
-
-      const status = traced.status;
-      const isIndeterminate =
-        Boolean(traced.error) || traced.signal !== null || status === null;
-      const passed = !isIndeterminate && status === 0;
-      if (isIndeterminate) indeterminate = true;
-      if (!passed) failedCount += 1;
-
-      let traceResult;
-      if (traced.traceReadError) {
-        traceResult = {
-          untraceable: true,
-          reason: `cannot read trace file: ${formatError(traced.traceReadError)}`,
-        };
-      } else {
-        traceResult = parseTraceText(traced.traceText, {
-          initialCwd: repository.manifestDir,
-          excludedRoots: [cacheRoot],
-        });
-      }
-
-      let invalidate = false;
-      if (!passed) {
-        invalidate = true;
-      }
-      if (traceResult.untraceable) {
-        if (isIndeterminate) {
-          writeErr(
-            `anchor: ERROR: trace failed and test status is unknown for ${JSON.stringify(command)}: ${traceResult.reason}`,
-          );
-        } else {
-          warn(
-            `trace untraceable for ${JSON.stringify(command)} (${traceResult.reason}); not caching`,
-          );
-        }
-        invalidate = true;
-      }
-
-      if (passed && !traceResult.untraceable && !cacheDisabled) {
-        const observeStart = performance.now();
-        const observed = await observeEffectiveDependencies({
-          traceObservations: traceResult.observations,
-          traceOutputs: traceResult.outputs,
-          declaredDependencies: entry.declaredDependencies,
-          suppressedPaths: entry.suppressedPaths,
-          repository,
-          obsCache: observationCache,
-          hashPool,
-          metrics,
-        });
-        checkTimeMs += performance.now() - observeStart;
-
-        if (observed.complete) {
-          const newRecord = {
-            schemaVersion: 1,
-            commandIdentity,
-            replacementMapHash: entry.replacementMapHash,
-            durationMs: Math.round(durationMs * 1000) / 1000,
-            dependencies: observed.dependencies,
-          };
-          try {
-            writeCacheRecordAtomic(cacheFile, newRecord);
-          } catch (error) {
-            warn(
-              `cache write failed for ${cacheFile}: ${formatError(error)}; running uncached`,
-            );
-          }
-        } else {
-          const detail = observed.error
-            ? `${observed.reason}: ${formatError(observed.error)}`
-            : observed.reason;
-          warn(
-            `dependency observation incomplete for ${JSON.stringify(command)} ` +
-              `(${observed.failedPath}: ${detail}); not caching`,
-          );
-          invalidate = true;
-        }
-      } else if (passed && !traceResult.untraceable && cacheReadError) {
-        // Cache read failure already warned; running uncached leaves the cache
-        // file untouched, matching the cache I/O degradation contract.
-      }
-
-      if (invalidate) {
+    if (!traceAvailable) {
+      const executionStart = performance.now();
+      const result = spawnSync('/bin/sh', ['-c', command], {
+        cwd: repository.manifestDir,
+        encoding: 'utf8',
+        maxBuffer: 64 * 1024 * 1024,
+      });
+      const durationMs = performance.now() - executionStart;
+      writeRunOutput(writeOut, writeErr, result);
+      const outcome = outcomeFor(result);
+      if (outcome.isIndeterminate) indeterminate = true;
+      if (!outcome.passed) failedCount += 1;
+      // Untraced fallback runs every test uncached without writing records;
+      // passing tests leave existing records intact, failures still invalidate.
+      if (!outcome.passed) {
         try {
           removeCacheRecord(cacheFile);
         } catch (error) {
           warn(`cache invalidation failed for ${cacheFile}: ${formatError(error)}`);
         }
       }
-
-      const testHashMs = metrics.hashTimeMs;
-      totalCheckMs += checkTimeMs;
-      totalHashMs += testHashMs;
-
-      let statusText;
-      if (passed) {
-        statusText = 'PASS';
-      } else if (isIndeterminate) {
-        const reason = traced.error
-          ? formatError(traced.error)
-          : traced.signal
-            ? `signal=${traced.signal}`
-            : 'unknown status';
-        statusText = `FAIL(${reason})`;
-      } else {
-        statusText = `FAIL(exit=${status})`;
-      }
-
-      writeOut(
-        `       ${statusText} duration=${formatMs(durationMs)}ms ` +
-          `check=${formatMs(checkTimeMs)}ms hash=${formatMs(testHashMs)}ms ` +
-          `hashed=${metrics.hashed} reused=${metrics.reused} probed=${metrics.probed}`,
-      );
+      writeRunStatus(writeOut, {
+        statusText: outcome.statusText,
+        durationMs,
+        checkTimeMs: 0,
+        metrics: null,
+      });
       continue;
     }
 
-    // Untraced fallback (strace or ptrace unavailable).
-    runCount += 1;
-    writeOut(`RUN  ${command}`);
-    writeOut(
-      `       reason=${decision.reason} replacement-hash=${entry.replacementMapHash.slice(0, 12)}`,
-    );
-    const executionStart = performance.now();
-    const result = spawnSync('/bin/sh', ['-c', command], {
-      cwd: repository.manifestDir,
-      encoding: 'utf8',
-      maxBuffer: 64 * 1024 * 1024,
-    });
-    const durationMs = performance.now() - executionStart;
-    for (const line of indentText(result.stdout, '       ')) writeOut(line);
-    for (const line of indentText(result.stderr, '       [stderr] ')) writeErr(line);
-    const status = result.status;
-    const isIndeterminate =
-      Boolean(result.error) || result.signal !== null || status === null;
-    const passed = !isIndeterminate && status === 0;
-    if (isIndeterminate) indeterminate = true;
-    if (!passed) failedCount += 1;
-    if (!passed || cacheDisabled) {
+    const traced = executeTraced(command, { cwd: repository.manifestDir });
+    const durationMs = traced.durationMs;
+    writeRunOutput(writeOut, writeErr, traced);
+    const outcome = outcomeFor(traced);
+    if (outcome.isIndeterminate) indeterminate = true;
+    if (!outcome.passed) failedCount += 1;
+
+    let traceResult;
+    if (traced.traceReadError) {
+      traceResult = {
+        untraceable: true,
+        reason: `cannot read trace file: ${formatError(traced.traceReadError)}`,
+      };
+    } else {
+      traceResult = parseTraceText(traced.traceText, {
+        initialCwd: repository.manifestDir,
+        excludedRoots: [cacheRoot],
+      });
+    }
+
+    let invalidate = !outcome.passed;
+    if (traceResult.untraceable) {
+      if (outcome.isIndeterminate) {
+        writeErr(
+          `anchor: ERROR: trace failed and test status is unknown for ${JSON.stringify(command)}: ${traceResult.reason}`,
+        );
+      } else {
+        warn(
+          `trace untraceable for ${JSON.stringify(command)} (${traceResult.reason}); not caching`,
+        );
+      }
+      invalidate = true;
+    }
+
+    if (outcome.passed && !traceResult.untraceable && !cacheDisabled) {
+      const observeStart = performance.now();
+      const observed = await observeEffectiveDependencies({
+        traceObservations: traceResult.observations,
+        traceOutputs: traceResult.outputs,
+        declaredDependencies: entry.declaredDependencies,
+        suppressedPaths: entry.suppressedPaths,
+        repository,
+        observation,
+      });
+      checkTimeMs += performance.now() - observeStart;
+
+      if (observed.complete) {
+        const newRecord = {
+          schemaVersion: 1,
+          commandIdentity,
+          replacementMapHash: entry.replacementMapHash,
+          durationMs: Math.round(durationMs * 1000) / 1000,
+          dependencies: observed.dependencies,
+        };
+        try {
+          writeCacheRecordAtomic(cacheFile, newRecord);
+        } catch (error) {
+          warn(
+            `cache write failed for ${cacheFile}: ${formatError(error)}; running uncached`,
+          );
+        }
+      } else {
+        const detail = observed.error
+          ? `${observed.reason}: ${formatError(observed.error)}`
+          : observed.reason;
+        warn(
+          `dependency observation incomplete for ${JSON.stringify(command)} ` +
+            `(${observed.failedPath}: ${detail}); not caching`,
+        );
+        invalidate = true;
+      }
+    }
+
+    if (invalidate) {
       try {
         removeCacheRecord(cacheFile);
       } catch (error) {
         warn(`cache invalidation failed for ${cacheFile}: ${formatError(error)}`);
       }
     }
-    let statusText;
-    if (passed) {
-      statusText = 'PASS';
-    } else if (isIndeterminate) {
-      const reason = result.error
-        ? formatError(result.error)
-        : result.signal
-          ? `signal=${result.signal}`
-          : 'unknown status';
-      statusText = `FAIL(${reason})`;
-    } else {
-      statusText = `FAIL(exit=${status})`;
-    }
-    writeOut(
-      `       ${statusText} duration=${formatMs(durationMs)}ms ` +
-        `check=0.000ms hash=0.000ms hashed=0 reused=0 probed=0`,
-    );
+
+    totalCheckMs += checkTimeMs;
+    totalHashMs += metrics.hashTimeMs;
+    writeRunStatus(writeOut, {
+      statusText: outcome.statusText,
+      durationMs,
+      checkTimeMs,
+      metrics,
+    });
   }
 
   const netSavedMs = totalSavedMs - totalCheckMs;

@@ -21,16 +21,13 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   canonicalPath,
   canonicalPathNoFollow,
+  createRepositoryContext,
   isInside,
   sha256Hex,
   toPosix,
 } from '../src/repository.js';
 
-const SUPPORTED_GENERATORS = new Set([
-  'Ninja',
-  'Ninja Multi-Config',
-  'Unix Makefiles',
-]);
+const SUPPORTED_GENERATORS = new Set(['Ninja', 'Unix Makefiles']);
 
 const UNSUPPORTED_TEST_PROPERTIES = [
   'WILL_FAIL',
@@ -229,6 +226,26 @@ let sourceDir;
 let buildDir;
 let manifestPath;
 let manifestDir;
+let repository;
+
+function portablePath(absPath) {
+  return repository.toStorage(absPath);
+}
+
+function portableArg(value) {
+  const text = String(value);
+  if (repository.inGit && path.isAbsolute(text)) {
+    try {
+      const canonical = canonicalPath(text);
+      if (isInside(canonical, repository.physicalRoot)) {
+        return repository.toStorage(canonical);
+      }
+    } catch {
+      // Fall back to text-prefix portability below.
+    }
+  }
+  return repository.portableText(text);
+}
 
 function propertyMap(testInfo) {
   const map = new Map();
@@ -411,6 +428,7 @@ async function extractManifest(rawArgs) {
   sourceDir = canonicalPath(path.resolve(args.sourceDir));
   manifestPath = canonicalPathNoFollow(path.resolve(args.manifest));
   manifestDir = path.dirname(manifestPath);
+  repository = createRepositoryContext(manifestPath);
   const requestedConfig = args.config ?? '';
 
   for (const [label, dir] of [
@@ -430,11 +448,10 @@ async function extractManifest(rawArgs) {
   if (!SUPPORTED_GENERATORS.has(generator)) {
     fail(
       `unsupported CMake generator ${JSON.stringify(generator)}; ` +
-        'Anchor manifest extraction supports Ninja, Ninja Multi-Config, and ' +
-        'Unix Makefiles',
+        'Anchor manifest extraction supports only Ninja and Unix Makefiles',
     );
   }
-  const ninjaGenerator = generator.startsWith('Ninja');
+  const ninjaGenerator = generator === 'Ninja';
   if (ninjaGenerator) {
     if (!fs.existsSync(path.join(buildDir, 'build.ninja'))) {
       fail('build.ninja is missing; configure and build the test targets first');
@@ -493,8 +510,7 @@ async function extractManifest(rawArgs) {
     .split(';')
     .map((entry) => entry.trim())
     .filter((entry) => entry.length > 0);
-  const multiConfig =
-    generator === 'Ninja Multi-Config' || configurationTypes.length > 1;
+  const multiConfig = configurationTypes.length > 1;
   let configuration;
   if (requestedConfig !== '') {
     configuration = configurations.find((entry) => entry.name === requestedConfig);
@@ -672,7 +688,7 @@ async function extractManifest(rawArgs) {
     };
     if (versionResult.error) version.error = versionResult.error.code ?? versionResult.error.message;
     const details = {
-      path: toPosix(toolPath),
+      path: portablePath(toolPath),
       sha256: contentHash,
       version,
     };
@@ -750,7 +766,7 @@ async function extractManifest(rawArgs) {
     });
   }
 
-  function ninjaDepsForObject(objectAbs, targetName) {
+  function statObjectForTarget(objectAbs, targetName) {
     const objectRel = toPosix(path.relative(buildDir, objectAbs));
     let objectStat;
     try {
@@ -765,6 +781,11 @@ async function extractManifest(rawArgs) {
     if (!objectStat.isFile()) {
       fail(`object output ${objectRel} for target "${targetName}" is not a regular file`);
     }
+    return { objectRel, objectStat };
+  }
+
+  function ninjaDepsForObject(objectAbs, targetName) {
+    const { objectRel, objectStat } = statObjectForTarget(objectAbs, targetName);
     const objectArg = isInside(objectAbs, buildDir) ? objectRel : objectAbs;
     const result = spawnSync(ninjaCommand, ['-C', buildDir, '-t', 'deps', objectArg], {
       encoding: 'utf8',
@@ -931,21 +952,7 @@ async function extractManifest(rawArgs) {
   }
 
   function makefileDepsForObject(objectAbs, targetName, compileDirectoryAbs) {
-    const objectRel = toPosix(path.relative(buildDir, objectAbs));
-    let objectStat;
-    try {
-      objectStat = fs.statSync(objectAbs, { bigint: true });
-    } catch (error) {
-      fail(
-        `object file ${objectRel} for target "${targetName}" is missing ` +
-          `(${error.code ?? error.message}); build the test targets before ` +
-          'running the Anchor manifest target',
-      );
-    }
-    if (!objectStat.isFile()) {
-      fail(`object output ${objectRel} for target "${targetName}" is not a regular file`);
-    }
-
+    const { objectRel, objectStat } = statObjectForTarget(objectAbs, targetName);
     const depfileAbs = `${objectAbs}.d`;
     const depfileRel = toPosix(path.relative(buildDir, depfileAbs));
     let depfileStat;
@@ -1187,40 +1194,35 @@ async function extractManifest(rawArgs) {
 
     const compileRecords = compiledEntries.map((compiled) => ({
       target: compiled.target.name,
-      directory: toPosix(compiled.entry.directoryAbs),
-      file: toPosix(compiled.sourceAbs),
-      output: toPosix(compiled.entry.outputAbs),
-      argv: compiled.entry.argv,
+      directory: portablePath(compiled.entry.directoryAbs),
+      file: portablePath(compiled.sourceAbs),
+      output: portablePath(compiled.entry.outputAbs),
+      argv: compiled.entry.argv.map(portableArg),
     }));
+    const portableFragments = (fragments) =>
+      (fragments ?? []).map((fragment) => ({
+        role: fragment.role ?? null,
+        fragment: portableArg(fragment.fragment ?? ''),
+      }));
     const linkRecords = closureTargets.map((current) => ({
       name: current.name,
       type: current.type ?? null,
       link: current.link
         ? {
             language: current.link.language ?? null,
-            commandFragments: (current.link.commandFragments ?? []).map(
-              (fragment) => ({
-                role: fragment.role ?? null,
-                fragment: fragment.fragment ?? '',
-              }),
-            ),
+            commandFragments: portableFragments(current.link.commandFragments),
           }
         : null,
       archive: current.archive
         ? {
-            commandFragments: (current.archive.commandFragments ?? []).map(
-              (fragment) => ({
-                role: fragment.role ?? null,
-                fragment: fragment.fragment ?? '',
-              }),
-            ),
+            commandFragments: portableFragments(current.archive.commandFragments),
           }
         : null,
     }));
     const cacheRecords = [...cache.entries.entries()]
       .filter(([key]) => key.startsWith('CMAKE_') && !key.endsWith('-ADVANCED'))
       .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
-      .map(([key, value]) => [key, value]);
+      .map(([key, value]) => [key, portableArg(value)]);
 
     const details = {
       schemaVersion: 1,

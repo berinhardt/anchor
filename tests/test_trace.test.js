@@ -5,7 +5,15 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { probeTraceCapability } from '../src/trace.js';
+import { parseTraceText, probeTraceCapability } from '../src/trace.js';
+import {
+  ObservationCache,
+  ObservationContext,
+  ObservationMetrics,
+  observeEffectiveDependencies,
+} from '../src/observations.js';
+import { HashPool } from '../src/hash-pool.js';
+import { createRepositoryContext } from '../src/repository.js';
 import {
   makeTempDir,
   writeManifest,
@@ -216,6 +224,53 @@ test('trace parser handles quoted and spaced paths', (t) => {
   assert.equal(parseRunLine(third.stdout)[0].action, 'RUN');
 });
 
+test('trace parser and effective dependencies preserve existence alongside content and metadata', async () => {
+  const dir = makeTempDir();
+  const file = path.join(dir, 'both.txt');
+  fs.writeFileSync(file, 'both');
+  const repository = createRepositoryContext(path.join(dir, 'tests.anchor'));
+  const traceText = [
+    '101 openat(AT_FDCWD, "both.txt", O_RDONLY) = 3',
+    '101 read(3, "both", 4) = 4',
+    '101 newfstatat(AT_FDCWD, "both.txt", {st_mode=S_IFREG|0644, st_size=4, ...}, 0) = 0',
+    '101 newfstatat(AT_FDCWD, "both.txt", 0x7fff, 0) = -1 ENOENT (No such file or directory)',
+    '101 close(3) = 0',
+  ].join('\n');
+  const parsed = parseTraceText(traceText, { initialCwd: dir });
+  assert.equal(parsed.untraceable, false, parsed.reason);
+  const kinds = new Set(parsed.observations.map((observation) => observation.kind));
+  assert.equal(kinds.has('content'), true);
+  assert.equal(kinds.has('metadata'), true);
+  assert.equal(kinds.has('existence'), true);
+
+  const hashPool = new HashPool({ size: 1 });
+  try {
+    const observation = new ObservationContext(
+      new ObservationCache(),
+      hashPool,
+      new ObservationMetrics(),
+    );
+    const observed = await observeEffectiveDependencies({
+      traceObservations: parsed.observations,
+      traceOutputs: parsed.outputs,
+      declaredDependencies: [],
+      suppressedPaths: [],
+      repository,
+      observation,
+    });
+    assert.equal(observed.complete, true);
+    const dependency = observed.dependencies.find(
+      (entry) => path.basename(entry.path) === 'both.txt',
+    );
+    assert.ok(dependency, 'expected both.txt dependency');
+    assert.equal(dependency.facets.existence, 'EXISTS');
+    assert.equal(dependency.facets.content.sha256, cryptoHash('both'));
+    assert.equal(dependency.facets.metadata.type, 'file');
+  } finally {
+    await hashPool.close();
+  }
+});
+
 test('failed existence lookups are recorded as NOTEXIST and retrigger when created', (t) => {
   if (skipWithoutTrace(t)) return;
   const dir = makeTempDir();
@@ -419,6 +474,79 @@ test('test-written outputs are excluded, including read-and-written files', (t) 
   const fourth = runAnchor(['--hash-time-ms', '0'], { cwd: dir, home });
   assert.equal(fourth.status, 0, fourth.stderr);
   assert.equal(parseRunLine(fourth.stdout)[0].action, 'RUN');
+});
+
+test('creating a symlink excludes the link path but preserves the read target as an input', (t) => {
+  if (skipWithoutTrace(t)) return;
+  const dir = makeTempDir();
+  const home = makeTempDir();
+  const target = path.join(dir, 'target.txt');
+  fs.writeFileSync(target, 'target-one');
+  writeManifest(dir, {
+    'ln -sf target.txt link.txt && cat target.txt >/dev/null': {},
+    'ln -sf target.txt link2.txt && cat link2.txt >/dev/null': {},
+  });
+  const first = runAnchor(['--hash-time-ms', '0'], { cwd: dir, home });
+  assert.equal(first.status, 0, first.stderr);
+  assert.deepEqual(parseRunLine(first.stdout).map((run) => run.action), ['RUN', 'RUN']);
+  assert.deepEqual(parseRunLine(first.stdout).map((run) => run.status), ['PASS', 'PASS']);
+  const records = readOnlyRecords(home);
+  assert.equal(records.length, 2);
+  for (const { record } of records) {
+    const targetDep = findDependency(record, 'target.txt');
+    assert.ok(targetDep, `expected target.txt dependency for ${record.commandIdentity}`);
+    assert.equal(targetDep.facets.content.sha256, cryptoHash('target-one'));
+    assert.equal(
+      record.dependencies.some((dependency) =>
+        ['link.txt', 'link2.txt'].includes(path.basename(dependency.path)),
+      ),
+      false,
+    );
+  }
+
+  const second = runAnchor(['--hash-time-ms', '0'], { cwd: dir, home });
+  assert.equal(second.status, 0, second.stderr);
+  assert.deepEqual(parseRunLine(second.stdout).map((run) => run.action), ['SKIP', 'SKIP']);
+
+  fs.writeFileSync(target, 'target-two');
+  const third = runAnchor(['--hash-time-ms', '0'], { cwd: dir, home });
+  assert.equal(third.status, 0, third.stderr);
+  assert.deepEqual(parseRunLine(third.stdout).map((run) => run.action), ['RUN', 'RUN']);
+});
+
+test('O_CREAT with O_RDONLY or O_RDWR marks created paths as outputs rather than inputs', (t) => {
+  if (skipWithoutTrace(t)) return;
+  const dir = makeTempDir();
+  const home = makeTempDir();
+  fs.writeFileSync(
+    path.join(dir, 'create_open.py'),
+    [
+      'import os',
+      "fd = os.open('read_created.txt', os.O_CREAT | os.O_RDONLY, 0o644)",
+      'os.read(fd, 16)',
+      'os.close(fd)',
+      "fd = os.open('rw_created.txt', os.O_CREAT | os.O_RDWR, 0o644)",
+      'os.close(fd)',
+    ].join('\n'),
+  );
+  writeManifest(dir, { 'python3 create_open.py >/dev/null': {} });
+  const first = runAnchor(['--hash-time-ms', '0'], { cwd: dir, home });
+  assert.equal(first.status, 0, first.stderr);
+  assert.equal(parseRunLine(first.stdout)[0].status, 'PASS');
+  assert.equal(fs.existsSync(path.join(dir, 'read_created.txt')), true);
+  assert.equal(fs.existsSync(path.join(dir, 'rw_created.txt')), true);
+  const record = readOnlyRecords(home)[0].record;
+  for (const name of ['read_created.txt', 'rw_created.txt']) {
+    assert.equal(
+      record.dependencies.some((dependency) => path.basename(dependency.path) === name),
+      false,
+      `${name} should be excluded as a test output`,
+    );
+  }
+
+  const second = runAnchor(['--hash-time-ms', '0'], { cwd: dir, home });
+  assert.equal(second.status, 0, second.stderr);
+  assert.equal(parseRunLine(second.stdout)[0].action, 'SKIP');
 });
 
 test('pseudo-filesystems and deleted files are excluded from traced dependencies', (t) => {
@@ -724,6 +852,50 @@ test('unusable strace or denied ptrace falls back to untraced uncached execution
     assert.equal(fs.readFileSync(path.join(dir, 'runs.txt'), 'utf8'), 'x');
     assert.equal(findCacheRecords(home).length, 0);
   }
+});
+
+test('untraced fallback preserves existing records for passing tests and invalidates them on failure', (t) => {
+  if (skipWithoutTrace(t)) return;
+  const dir = makeTempDir();
+  const home = makeTempDir();
+  fs.writeFileSync(path.join(dir, 'dep.txt'), 'good');
+  const command = 'test "$(cat dep.txt)" = good && printf x >> runs.txt';
+  writeManifest(dir, {
+    [command]: {
+      target: ['dep.txt'],
+    },
+  });
+  const prime = runAnchor(['--hash-time-ms', '0'], { cwd: dir, home });
+  assert.equal(prime.status, 0, prime.stderr);
+  const recordsAfterPrime = findCacheRecords(home);
+  assert.equal(recordsAfterPrime.length, 1);
+  const snapshot = fs.readFileSync(recordsAfterPrime[0], 'utf8');
+
+  const fakeBin = makeFakeStrace('ptrace-denied');
+  const passRun = runAnchor(['--hash-time-ms', '0'], {
+    cwd: dir,
+    home,
+    env: { PATH: `${fakeBin}:${process.env.PATH}` },
+  });
+  assert.equal(passRun.status, 0, passRun.stderr);
+  const passResult = parseRunLine(passRun.stdout)[0];
+  assert.equal(passResult.action, 'RUN');
+  assert.equal(passResult.status, 'PASS');
+  assert.match(passRun.stderr, /untraced and uncached/i);
+  assert.equal(fs.readFileSync(path.join(dir, 'runs.txt'), 'utf8'), 'xx');
+  assert.deepEqual(findCacheRecords(home), recordsAfterPrime);
+  assert.equal(fs.readFileSync(recordsAfterPrime[0], 'utf8'), snapshot);
+
+  fs.writeFileSync(path.join(dir, 'dep.txt'), 'bad');
+  const failRun = runAnchor(['--hash-time-ms', '0'], {
+    cwd: dir,
+    home,
+    env: { PATH: `${fakeBin}:${process.env.PATH}` },
+  });
+  assert.equal(failRun.status, 1);
+  assert.equal(parseRunLine(failRun.stdout)[0].action, 'RUN');
+  assert.equal(parseRunLine(failRun.stdout)[0].status, 'FAIL');
+  assert.equal(findCacheRecords(home).length, 0);
 });
 
 test('absent strace falls back to untraced uncached execution without skipping or writing records', () => {

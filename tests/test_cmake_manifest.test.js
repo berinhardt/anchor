@@ -4,12 +4,14 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  initGitRepo,
   makeTempDir,
   parseRunLine,
   parseSummary,
   readOnlyRecords,
   repoRoot,
   runAnchor,
+  runGit,
 } from './helpers.js';
 import { probeTraceCapability } from '../src/trace.js';
 
@@ -397,30 +399,54 @@ test('extractor fails loudly on missing or stale Ninja depfiles', { skip: !tools
   }
 });
 
-test('extractor rejects unsupported CMake generators clearly', () => {
-  const workspace = makeTempDir('anchor-cmake-generator-');
-  const sourceDir = path.join(workspace, 'src');
-  const buildDir = path.join(workspace, 'build');
-  fs.mkdirSync(sourceDir, { recursive: true });
-  fs.mkdirSync(buildDir, { recursive: true });
-  fs.writeFileSync(
-    path.join(buildDir, 'CMakeCache.txt'),
-    'CMAKE_GENERATOR:INTERNAL=Xcode\n',
-  );
-  const manifestPath = path.join(sourceDir, 'tests.anchor');
-  const result = runCommand(process.execPath, [
-    path.join(cmakeDir, 'anchor-manifest.mjs'),
-    '--build-dir',
-    buildDir,
-    '--source-dir',
-    sourceDir,
-    '--manifest',
-    manifestPath,
-  ]);
-  assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /unsupported CMake generator "Xcode"/i);
-  assert.match(result.stderr, /supports Ninja, Ninja Multi-Config, and Unix Makefiles/i);
-  assert.equal(fs.existsSync(manifestPath), false);
+test('extractor rejects unsupported CMake generators clearly, including Ninja Multi-Config', () => {
+  for (const generator of ['Xcode', 'Ninja Multi-Config']) {
+    const workspace = makeTempDir('anchor-cmake-generator-');
+    const sourceDir = path.join(workspace, 'src');
+    const buildDir = path.join(workspace, 'build');
+    fs.mkdirSync(sourceDir, { recursive: true });
+    fs.mkdirSync(buildDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(buildDir, 'CMakeCache.txt'),
+      `CMAKE_GENERATOR:INTERNAL=${generator}\n`,
+    );
+    const manifestPath = path.join(sourceDir, 'tests.anchor');
+    const result = runCommand(process.execPath, [
+      path.join(cmakeDir, 'anchor-manifest.mjs'),
+      '--build-dir',
+      buildDir,
+      '--source-dir',
+      sourceDir,
+      '--manifest',
+      manifestPath,
+    ]);
+    assert.notEqual(result.status, 0);
+    assert.match(
+      result.stderr,
+      new RegExp(`unsupported CMake generator "${generator.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"`, 'i'),
+    );
+    assert.match(result.stderr, /supports only Ninja and Unix Makefiles/i);
+    assert.equal(fs.existsSync(manifestPath), false);
+  }
+});
+
+test('extractor rejects a real Ninja Multi-Config build with an unsupported-generator error', { skip: !toolsAvailable }, (t) => {
+  const fixture = createMinimalProject();
+  const configure = configureFixture(fixture, [], { generator: 'Ninja Multi-Config' });
+  if (configure.status !== 0) {
+    if (/not a known generator|Could not create named generator/i.test(`${configure.stdout}\n${configure.stderr}`)) {
+      t.skip('Ninja Multi-Config generator is unavailable');
+      return;
+    }
+    assert.fail(`configure failed:\n${configure.stdout}\n${configure.stderr}`);
+  }
+  const build = buildFixture(fixture, [], { config: 'Debug' });
+  assert.equal(build.status, 0, build.stderr);
+  const extract = runManifestTarget(fixture, { config: 'Debug' });
+  assert.notEqual(extract.status, 0);
+  assert.match(extract.stderr, /unsupported CMake generator "Ninja Multi-Config"/i);
+  assert.match(extract.stderr, /supports only Ninja and Unix Makefiles/i);
+  assert.equal(fs.existsSync(fixture.manifestPath), false);
 });
 
 test('target fingerprint file is deterministic and changes with build flags/config', { skip: !toolsAvailable }, () => {
@@ -614,6 +640,97 @@ test('end-to-end fake doctest flow drives the real Anchor CLI through selection 
   assert.equal(rebuiltSummary.run, rebuiltRunEntries.length);
   assert.equal(rebuiltSummary.skipped, rebuiltSkipEntries.length);
   assert.equal(rebuiltSummary.failed, 0);
+});
+
+test('CMake fingerprints are canonicalized to repository storage form and share records across linked worktrees', { skip: !toolsAvailable || !probeTraceCapability().available }, () => {
+  const base = makeTempDir('anchor-cmake-worktrees-');
+  const repo = path.join(base, 'repo');
+  fs.mkdirSync(repo);
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, '.gitignore'), '.cache/\nbuild/\n');
+  fs.writeFileSync(path.join(repo, 'main.cpp'), 'int main() { return 0; }\n');
+  fs.writeFileSync(
+    path.join(repo, 'CMakeLists.txt'),
+    `cmake_minimum_required(VERSION 3.27)
+project(anchor_worktree CXX)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+include(CTest)
+enable_testing()
+add_executable(t main.cpp)
+add_test(NAME T COMMAND t)
+include("\${ANCHOR_CMAKE_DIR}/AnchorManifest.cmake")
+anchor_add_manifest(NAME anchor_manifest)
+`,
+  );
+  runGit(['add', '.gitignore', 'main.cpp', 'CMakeLists.txt'], repo);
+  runGit(['commit', '-q', '-m', 'worktree fixture'], repo);
+  const worktree2 = path.join(base, 'wt2');
+  runGit(['worktree', 'add', '-q', '-b', 'wt2', worktree2], repo);
+
+  const prepared = [];
+  for (const root of [repo, worktree2]) {
+    const buildDir = path.join(root, 'build');
+    const configure = runCommand('cmake', [
+      '-S',
+      root,
+      '-B',
+      buildDir,
+      '-G',
+      'Ninja',
+      `-DANCHOR_CMAKE_DIR=${cmakeDir}`,
+    ]);
+    assert.equal(configure.status, 0, `configure failed:\n${configure.stdout}\n${configure.stderr}`);
+    const build = runCommand('cmake', ['--build', buildDir]);
+    assert.equal(build.status, 0, `build failed:\n${build.stdout}\n${build.stderr}`);
+    const extract = runCommand('cmake', ['--build', buildDir, '--target', 'anchor_manifest']);
+    assert.equal(extract.status, 0, `extract failed:\n${extract.stdout}\n${extract.stderr}`);
+    const manifestPath = path.join(root, 'tests.anchor');
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    const replacementMap = Object.values(manifest)[0];
+    const fingerprintRel = Object.values(replacementMap)[0].find((dep) =>
+      dep.startsWith('build/.anchor/fingerprints/'),
+    );
+    assert.ok(fingerprintRel);
+    // The shell probes its working directory, whose metadata differs between
+    // linked worktrees (an accepted metadata cross-worktree limitation); this
+    // test isolates portability of the generated CMake fingerprint record.
+    for (const map of Object.values(manifest)) {
+      map['.'] = [];
+    }
+    fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+    prepared.push({
+      root,
+      manifestPath,
+      fingerprintRel,
+      fingerprintText: fs.readFileSync(path.join(root, fingerprintRel), 'utf8'),
+    });
+  }
+
+  assert.equal(prepared[0].fingerprintRel, prepared[1].fingerprintRel);
+  assert.equal(prepared[0].fingerprintText, prepared[1].fingerprintText);
+  const firstDoc = JSON.parse(prepared[0].fingerprintText);
+  assert.match(firstDoc.digest, /^[0-9a-f]{64}$/);
+  for (const root of [repo, worktree2]) {
+    const realRoot = fs.realpathSync(root);
+    assert.equal(prepared[0].fingerprintText.includes(realRoot), false);
+    assert.equal(prepared[1].fingerprintText.includes(realRoot), false);
+  }
+
+  const home = makeTempDir('anchor-cmake-worktree-home-');
+  const firstRun = runAnchor(['--hash-time-ms', '0'], { cwd: repo, home });
+  assert.equal(firstRun.status, 0, `${firstRun.stdout}\n${firstRun.stderr}`);
+  assert.equal(parseRunLine(firstRun.stdout)[0].action, 'RUN');
+  assert.equal(readOnlyRecords(home).length, 1);
+
+  const secondRun = runAnchor(['--hash-time-ms', '0'], { cwd: worktree2, home });
+  assert.equal(secondRun.status, 0, `${secondRun.stdout}\n${secondRun.stderr}`);
+  assert.equal(
+    parseRunLine(secondRun.stdout)[0].action,
+    'SKIP',
+    `${secondRun.stdout}\n${secondRun.stderr}`,
+  );
+  assert.equal(readOnlyRecords(home).length, 1);
 });
 
 test('package assets include the CMake helper and extractor', () => {

@@ -5,6 +5,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { HashPool } from '../src/hash-pool.js';
+import { cacheRecordPath } from '../src/cache.js';
+import { loadManifest } from '../src/manifest.js';
+import { createRepositoryContext } from '../src/repository.js';
 import {
   makeTempDir,
   writeManifest,
@@ -427,6 +430,42 @@ test('cheap tests run without pre-run dependency checks when duration is below t
   const third = runAnchor(['--hash-time-ms', '0'], { cwd: dir, home });
   assert.equal(third.status, 0, third.stderr);
   assert.equal(parseRunLine(third.stdout)[0].action, 'SKIP');
+});
+
+test('unresolvable dependency paths during cheap-test counting run the test safely', () => {
+  const dir = makeTempDir();
+  const home = makeTempDir();
+  fs.writeFileSync(path.join(dir, 'dep.txt'), 'stable');
+  writeManifest(dir, { true: {} });
+  const manifestPath = path.join(dir, 'tests.anchor');
+  const repository = createRepositoryContext(manifestPath, { home });
+  const manifest = loadManifest(manifestPath, repository);
+  const command = manifest.commands[0];
+  const cacheFile = cacheRecordPath(repository, command.command);
+  fs.mkdirSync(path.dirname(cacheFile), { recursive: true });
+  fs.symlinkSync('loop', path.join(dir, 'loop'));
+  fs.writeFileSync(
+    cacheFile,
+    JSON.stringify({
+      schemaVersion: 1,
+      commandIdentity: command.command,
+      replacementMapHash: command.replacementMapHash,
+      durationMs: 5,
+      dependencies: [
+        {
+          path: 'loop/dep.txt',
+          facets: { content: { sha256: sha256Hex('whatever') } },
+        },
+      ],
+    }),
+  );
+
+  const result = runAnchor(['--hash-time-ms', '1000'], { cwd: dir, home });
+  assert.equal(result.status, 0, result.stderr);
+  const run = parseRunLine(result.stdout)[0];
+  assert.equal(run.action, 'RUN');
+  assert.equal(run.status, 'PASS');
+  assert.match(run.fields.reason, /unresolvable|dependency-changed/);
 });
 
 test('cheap-test threshold counts only unconfirmed content dependencies in the run-scoped cache', () => {

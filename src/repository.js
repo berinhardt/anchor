@@ -137,6 +137,68 @@ function replaceRootPrefixes(command, roots) {
   return output;
 }
 
+function isPathBoundaryAfter(command, index) {
+  if (index >= command.length) return true;
+  const next = command[index];
+  if (next === '/') return true;
+  return !/[A-Za-z0-9._-]/.test(next);
+}
+
+function isPathBoundaryBeforeAllowFlag(text, index) {
+  if (index === 0) return true;
+  const previous = text[index - 1];
+  if (previous === '/') return false;
+  if (!/[A-Za-z0-9._-]/.test(previous)) return true;
+  // Allow option prefixes such as -I/path, -L/path, or -isystem/path while
+  // still refusing arbitrary text paths such as /prefix<root>/suffix.
+  let segmentStart = index - 1;
+  while (segmentStart > 0 && !/[\s,;=:]/.test(text[segmentStart - 1])) {
+    segmentStart -= 1;
+  }
+  const prefix = text.slice(segmentStart, index);
+  return /^-[A-Za-z][A-Za-z0-9_-]*$/.test(prefix);
+}
+
+function replaceRootPrefixesInText(text, roots) {
+  if (roots.length === 0) return text;
+  let output = '';
+  let position = 0;
+  while (position < text.length) {
+    let bestIndex = -1;
+    let bestRoot = '';
+    for (const root of roots) {
+      let searchFrom = position;
+      while (searchFrom <= text.length) {
+        const index = text.indexOf(root, searchFrom);
+        if (index === -1) break;
+        if (
+          isPathBoundaryBeforeAllowFlag(text, index) &&
+          isPathBoundaryAfter(text, index + root.length)
+        ) {
+          if (
+            bestIndex === -1 ||
+            index < bestIndex ||
+            (index === bestIndex && root.length > bestRoot.length)
+          ) {
+            bestIndex = index;
+            bestRoot = root;
+          }
+          break;
+        }
+        searchFrom = index + 1;
+      }
+    }
+    if (bestIndex === -1) {
+      output += text.slice(position);
+      break;
+    }
+    output += text.slice(position, bestIndex);
+    output += '<repo>';
+    position = bestIndex + bestRoot.length;
+  }
+  return output;
+}
+
 function gitRawOutput(manifestDir, args) {
   try {
     return execFileSync('git', ['-C', manifestDir, ...args], {
@@ -273,6 +335,13 @@ export function createRepositoryContext(manifestPath, options = {}) {
       const roots = [...new Set([logicalRoot, physicalRoot].filter(Boolean))]
         .sort((a, b) => b.length - a.length);
       return replaceRootPrefixes(command, roots);
+    },
+
+    portableText(text) {
+      if (!inGit) return text;
+      const roots = [...new Set([logicalRoot, physicalRoot].filter(Boolean))]
+        .sort((a, b) => b.length - a.length);
+      return replaceRootPrefixesInText(text, roots);
     },
   };
 
